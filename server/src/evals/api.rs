@@ -1054,6 +1054,51 @@ pub async fn get_run(
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
+pub struct DecisionQuery {
+    /// The run's model (LLM config id) to switch to.
+    pub candidate: Uuid,
+    /// The run's model in use now.
+    pub reference: Uuid,
+    /// Largest resolved-rate drop allowed, as a share (default 0.05).
+    pub max_quality_loss: Option<f64>,
+    /// Smallest saving worth a switch, as a share of the reference's cost (default 0).
+    pub min_savings: Option<f64>,
+    /// Fewer paired tasks than this is no evidence (default 10).
+    pub min_tasks: Option<u32>,
+}
+
+/// Whether the run shows that switching from `reference` to `candidate` keeps results: the same
+/// check as `nasiko eval gate` (`nasiko_evals::switch`), so the page and a deploy script agree.
+#[utoipa::path(get, path = "/api/evals/runs/{id}/decision", tag = "evals",
+    params(("id" = Uuid, Path, description = "Run id"), DecisionQuery),
+    responses((status = 200, description = "`nasiko_evals::switch::Decision`: verdict (`pass`, `block`, `insufficient_evidence`), reasons, paired tasks, difference with its 95% range, savings"),
+              (status = 404, description = "`not_found`")))]
+pub async fn get_decision(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<Uuid>,
+    Query(query): Query<DecisionQuery>,
+) -> Response {
+    use nasiko_evals::switch;
+    let result: ApiResult<Response> = async {
+        let user_id = user(&claims)?;
+        let run = serde_json::to_value(run_view(&state, user_id, id).await?).map_err(internal)?;
+        let mut policy = switch::Policy {
+            candidate: query.candidate.to_string(),
+            reference: query.reference.to_string(),
+            max_quality_loss: query
+                .max_quality_loss
+                .unwrap_or(switch::DEFAULT_MAX_QUALITY_LOSS),
+            min_savings: query.min_savings.unwrap_or(switch::DEFAULT_MIN_SAVINGS),
+            min_tasks: query.min_tasks.unwrap_or(switch::DEFAULT_MIN_TASKS),
+        };
+        Ok(data(switch::decide_run(&run, &mut policy)))
+    }
+    .await;
+    result.unwrap_or_else(IntoResponse::into_response)
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
 pub struct RunsQuery {
     /// Only this dataset's runs.
     pub dataset_id: Option<Uuid>,

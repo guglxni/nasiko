@@ -642,7 +642,7 @@ pub fn report(id: &str, format: &str) -> Result<()> {
 /// insufficient evidence), so a deploy script can stop on it.
 pub fn gate(id: &str, mut policy: nasiko_evals::switch::Policy, json: bool) -> Result<()> {
     let run = get(&format!("/evals/runs/{}", encode(id)))?;
-    let decision = gate_decision(&run, &mut policy);
+    let decision = nasiko_evals::switch::decide_run(&run, &mut policy);
     if json {
         println!("{}", serde_json::to_string_pretty(&decision)?);
     } else {
@@ -672,62 +672,6 @@ pub fn gate(id: &str, mut policy: nasiko_evals::switch::Policy, json: bool) -> R
         );
     }
     std::process::exit(decision.verdict.exit_code());
-}
-
-fn gate_decision(
-    run: &Value,
-    policy: &mut nasiko_evals::switch::Policy,
-) -> nasiko_evals::switch::Decision {
-    use nasiko_evals::switch::{Cell, decide, insufficient};
-    if run["status"] != "done" || !run["report"].is_object() {
-        return insufficient("run_not_finalized");
-    }
-    let model_id = |wanted: &str| {
-        let mut matches = run["models"]
-            .as_array()?
-            .iter()
-            .filter(|m| m["name"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted));
-        let id = matches.next()?["id"].as_str()?;
-        matches.next().is_none().then(|| id.to_string())
-    };
-    let (Some(candidate), Some(reference)) =
-        (model_id(&policy.candidate), model_id(&policy.reference))
-    else {
-        return insufficient("unknown_or_ambiguous_model");
-    };
-    policy.candidate = candidate;
-    policy.reference = reference;
-    let Some(results) = run["results"].as_array() else {
-        return insufficient("missing_results");
-    };
-    let mut cells = Vec::new();
-    for r in results {
-        let Some(model) = r["model_id"].as_str() else {
-            return insufficient("missing_model_id");
-        };
-        if model != policy.reference && model != policy.candidate {
-            continue;
-        }
-        let Some(attempt) = r["attempt"].as_u64().filter(|v| *v > 0) else {
-            return insufficient("missing_attempt_number");
-        };
-        if attempt != 1 {
-            continue;
-        }
-        let Some(task) = r["task_id"].as_str() else {
-            return insufficient("missing_task_id");
-        };
-        if r["status"] != "done" || r["failure"] == "infra_error" || !r["error"].is_null() {
-            return insufficient("ungraded_attempt");
-        }
-        cells.push(Cell {
-            task: task.to_string(),
-            model: model.to_string(),
-            resolved: r["resolved"].as_bool(),
-            cost_usd: r["cost_usd"].as_f64(),
-        });
-    }
-    decide(&cells, policy)
 }
 
 /// The report's summary as a table, then each model's headline.

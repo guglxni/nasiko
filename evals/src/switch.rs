@@ -21,6 +21,11 @@ pub struct Cell {
     pub cost_usd: Option<f64>,
 }
 
+/// `nasiko eval gate` and the Evals page's defaults.
+pub const DEFAULT_MAX_QUALITY_LOSS: f64 = 0.05;
+pub const DEFAULT_MIN_SAVINGS: f64 = 0.0;
+pub const DEFAULT_MIN_TASKS: u32 = 10;
+
 /// What a switch must keep.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
@@ -171,6 +176,62 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
     } else {
         decision(Verdict::Block, block)
     }
+}
+
+/// [`decide`] on a run as `GET /api/evals/runs/{id}` returns it, with the run-level holds: an
+/// unfinished run, an unknown or ambiguous model, a malformed row or an infra-failed first attempt
+/// is no evidence. The CLI's `nasiko eval gate` and the server's decision route both call this, so
+/// a deploy script and the Evals page cannot disagree. Resolves the models' names to ids in `policy`.
+pub fn decide_run(run: &serde_json::Value, policy: &mut Policy) -> Decision {
+    if run["status"] != "done" || !run["report"].is_object() {
+        return insufficient("run_not_finalized");
+    }
+    let model_id = |wanted: &str| {
+        let mut matches = run["models"]
+            .as_array()?
+            .iter()
+            .filter(|m| m["name"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted));
+        let id = matches.next()?["id"].as_str()?;
+        matches.next().is_none().then(|| id.to_string())
+    };
+    let (Some(candidate), Some(reference)) =
+        (model_id(&policy.candidate), model_id(&policy.reference))
+    else {
+        return insufficient("unknown_or_ambiguous_model");
+    };
+    policy.candidate = candidate;
+    policy.reference = reference;
+    let Some(results) = run["results"].as_array() else {
+        return insufficient("missing_results");
+    };
+    let mut cells = Vec::new();
+    for r in results {
+        let Some(model) = r["model_id"].as_str() else {
+            return insufficient("missing_model_id");
+        };
+        if model != policy.reference && model != policy.candidate {
+            continue;
+        }
+        let Some(attempt) = r["attempt"].as_u64().filter(|v| *v > 0) else {
+            return insufficient("missing_attempt_number");
+        };
+        if attempt != 1 {
+            continue;
+        }
+        let Some(task) = r["task_id"].as_str() else {
+            return insufficient("missing_task_id");
+        };
+        if r["status"] != "done" || r["failure"] == "infra_error" || !r["error"].is_null() {
+            return insufficient("ungraded_attempt");
+        }
+        cells.push(Cell {
+            task: task.to_string(),
+            model: model.to_string(),
+            resolved: r["resolved"].as_bool(),
+            cost_usd: r["cost_usd"].as_f64(),
+        });
+    }
+    decide(&cells, policy)
 }
 
 #[cfg(test)]
