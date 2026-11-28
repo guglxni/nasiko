@@ -186,17 +186,21 @@ function judged(
 /** A session's tasks: usually verified, one in three rejected by the gate (as real sessions often are). */
 function tasksOf(sessionId: string, original: string): EvalTask[] {
   const h = hash(sessionId)
-  return Array.from({ length: 1 + (h % 2) }, (_, j) => {
-    const rejected = (h + j) % 3 === 2
+  const repo = repoOf(sessionId)
+  const python = repo === 'acme/billing'
+  // One Python source demonstrates each qualification outcome, independent of its seed hash.
+  return Array.from({ length: python ? 3 : 1 + (h % 2) }, (_, j) => {
+    const rejected = python ? j > 0 : (h + j) % 3 === 2
+    const reason = python && j === 2 ? 'gate: AllFlaky' : 'gate: NoFailToPass'
     return {
       id: `${sessionId}:${j}`,
       session_id: sessionId,
-      repo: repoOf(sessionId),
-      language: repoOf(sessionId) === 'acme/billing' ? 'python' : 'rust',
+      repo,
+      language: python ? 'python' : 'rust',
       title: PROMPTS[(h + j) % PROMPTS.length]!,
       status: rejected ? 'rejected' : 'verified',
       stage: 'done',
-      reject_reason: rejected ? 'gate: NoFailToPass' : null,
+      reject_reason: rejected ? reason : null,
       reviewable: !rejected,
       original: {
         model: original,

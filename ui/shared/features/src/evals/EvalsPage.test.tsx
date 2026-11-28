@@ -91,6 +91,22 @@ describe('Evals (docs/superpowers/specs/2026-11-23-evals-design.md)', () => {
     expect(saved.getAttribute('href')).toMatch(/^\/evals\?dataset=.+&run=.+/)
   })
 
+  it('shows a Python dataset with verified, rejected and flaky-dropped tasks', async () => {
+    renderApp('/evals')
+    await sessionBoxes()
+    const rows = screen.getAllByRole('row').filter((row) => within(row).queryByText('acme/billing'))
+    const box = rows
+      .flatMap((row) => within(row).queryAllByRole('checkbox'))
+      .find((b) => !b.hasAttribute('data-disabled'))
+    expect(box).toBeDefined()
+    await userEvent.click(box!)
+    await userEvent.click(screen.getByRole('button', { name: copy.generate(1) }))
+    const ds = await screen.findByRole('region', { name: copy.steps.dataset }, T)
+    expect(await within(ds).findByText(/Python · Verified/, {}, T)).toBeVisible()
+    expect(within(ds).getByText(/Python · Not usable · gate: NoFailToPass/)).toBeVisible()
+    expect(within(ds).getByText(/Python · Not usable · gate: AllFlaky/)).toBeVisible()
+  })
+
   it('with no reviewer model, a person approves a kept task and it can run', async () => {
     configureMocks({ variant: 'evals-review' })
     renderApp('/evals')
