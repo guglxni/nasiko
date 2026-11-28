@@ -72,6 +72,18 @@ describe('Evals (docs/superpowers/specs/2026-11-23-evals-design.md)', () => {
       within(table).getAllByText(`${copy.results.best}:`, { exact: false }).length,
     ).toBeGreaterThan(0)
     expect(within(results).getAllByText(copy.results.bestOverall).length).toBeGreaterThan(0)
+    // With two or more models, the Decision says whether switching from the first keeps results.
+    if (used.length > 1) {
+      await userEvent.click(stepButton(copy.decision.title))
+      const decision = await screen.findByRole('region', { name: copy.decision.title }, T)
+      expect(
+        await within(decision).findByText(
+          new RegExp(Object.values(copy.decision.verdict).join('|')),
+          {},
+          T,
+        ),
+      ).toBeInTheDocument()
+    }
 
     // Back on Sessions, the run is saved, and reopens from the URL.
     await userEvent.click(stepButton(copy.steps.sessions))

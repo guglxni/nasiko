@@ -152,6 +152,7 @@ use crate::state::AppState;
         crate::evals::api::create_run,
         crate::evals::api::list_runs,
         crate::evals::api::get_run,
+        crate::evals::api::get_decision,
         crate::evals::api::get_attempt,
         crate::evals::api::cancel_run,
         crate::evals::api::delete_run,

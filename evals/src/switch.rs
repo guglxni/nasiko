@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::report::{Rate, mean_with_range};
+use crate::report::{Rate, mean_with_range, rate};
 
 /// One first attempt of a run, as the run API reports it.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +20,11 @@ pub struct Cell {
     /// The router's cost; `None` until the run is finalized, or when the model has no price.
     pub cost_usd: Option<f64>,
 }
+
+/// `nasiko eval gate` and the Evals page's defaults.
+pub const DEFAULT_MAX_QUALITY_LOSS: f64 = 0.05;
+pub const DEFAULT_MIN_SAVINGS: f64 = 0.0;
+pub const DEFAULT_MIN_TASKS: u32 = 10;
 
 /// What a switch must keep.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,7 +60,16 @@ impl Verdict {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PairedModel {
+    pub model: String,
+    pub resolved: Rate,
+    pub cost_per_task_usd: Option<f64>,
+    pub share_of_reference: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Decision {
+    pub models: Vec<PairedModel>,
     pub verdict: Verdict,
     pub reasons: Vec<&'static str>,
     /// Tasks both models attempted and were graded on.
@@ -70,6 +84,7 @@ pub struct Decision {
 
 pub fn insufficient(reason: &'static str) -> Decision {
     Decision {
+        models: Vec::new(),
         verdict: Verdict::InsufficientEvidence,
         reasons: vec![reason],
         paired: 0,
@@ -78,6 +93,60 @@ pub fn insufficient(reason: &'static str) -> Decision {
         candidate_usd: 0.0,
         reference_usd: 0.0,
     }
+}
+
+/// Apply the native gate to the public run representation used by both HTTP and the CLI.
+pub fn decide_run(run: &serde_json::Value, policy: &Policy) -> Decision {
+    if run["status"] != "done" || !run["report"].is_object() || !run["error"].is_null() {
+        return insufficient("run_not_finalized");
+    }
+    let model_id = |wanted: &str| {
+        let mut matches = run["models"]
+            .as_array()?
+            .iter()
+            .filter(|m| m["name"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted));
+        let id = matches.next()?["id"].as_str()?;
+        matches.next().is_none().then(|| id.to_string())
+    };
+    let (Some(candidate), Some(reference)) =
+        (model_id(&policy.candidate), model_id(&policy.reference))
+    else {
+        return insufficient("unknown_or_ambiguous_model");
+    };
+    let mut policy = policy.clone();
+    policy.candidate = candidate;
+    policy.reference = reference;
+    let Some(results) = run["results"].as_array() else {
+        return insufficient("missing_results");
+    };
+    let mut cells = Vec::new();
+    for r in results {
+        let Some(model) = r["model_id"].as_str() else {
+            return insufficient("missing_model_id");
+        };
+        if model != policy.reference && model != policy.candidate {
+            continue;
+        }
+        let Some(attempt) = r["attempt"].as_u64().filter(|v| *v > 0) else {
+            return insufficient("missing_attempt_number");
+        };
+        if attempt != 1 {
+            continue;
+        }
+        let Some(task) = r["task_id"].as_str() else {
+            return insufficient("missing_task_id");
+        };
+        if r["status"] != "done" || r["failure"] == "infra_error" || !r["error"].is_null() {
+            return insufficient("ungraded_attempt");
+        }
+        cells.push(Cell {
+            task: task.to_string(),
+            model: model.to_string(),
+            resolved: r["resolved"].as_bool(),
+            cost_usd: r["cost_usd"].as_f64(),
+        });
+    }
+    decide(&cells, &policy)
 }
 
 pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
@@ -111,6 +180,7 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
     }
     let mut reasons = Vec::new();
     let (mut differences, mut candidate_usd, mut reference_usd) = (Vec::new(), 0.0, 0.0);
+    let (mut candidate_hits, mut reference_hits) = (Vec::new(), Vec::new());
     for pair in by_task.into_values() {
         let [Some(cand), Some(refr)] = pair else {
             reasons.push("unpaired_task");
@@ -127,6 +197,8 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
             }
             _ => reasons.push("unpriced_attempt"),
         }
+        candidate_hits.push(c);
+        reference_hits.push(r);
         differences.push(f64::from(u8::from(c)) - f64::from(u8::from(r)));
     }
     if !candidate_usd.is_finite() || !reference_usd.is_finite() {
@@ -147,7 +219,28 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
     if savings.is_some_and(|v| !v.is_finite()) {
         return insufficient("invalid_price_total");
     }
+    let complete = paired > 0
+        && reasons
+            .iter()
+            .all(|r| matches!(*r, "too_few_tasks" | "zero_reference_cost"));
+    let model = |id: &str, hits: &[bool], total: f64| PairedModel {
+        model: id.to_owned(),
+        resolved: rate(hits),
+        cost_per_task_usd: complete.then(|| total / f64::from(paired)),
+        share_of_reference: (complete && reference_usd > 0.0)
+            .then(|| total / reference_usd)
+            .filter(|value| value.is_finite()),
+    };
+    let models = if paired > 0 {
+        vec![
+            model(&policy.reference, &reference_hits, reference_usd),
+            model(&policy.candidate, &candidate_hits, candidate_usd),
+        ]
+    } else {
+        vec![]
+    };
     let decision = |verdict, reasons| Decision {
+        models,
         verdict,
         reasons,
         paired,
@@ -176,6 +269,43 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_and_cli_run_evidence_rejects_unfinished_failed_and_unpriced_attempts() {
+        use serde_json::json;
+        let policy = Policy {
+            candidate: "a".into(),
+            reference: "b".into(),
+            min_tasks: 1,
+            max_quality_loss: 0.05,
+            min_savings: 0.0,
+        };
+        let mut run = json!({"status":"done","report":{},"models":[{"id":"left","name":"a"},{"id":"right","name":"b"}],
+            "results":[{"model_id":"left","task_id":"one","attempt":1,"status":"done","resolved":true,"cost_usd":1.0},
+                       {"model_id":"right","task_id":"one","attempt":1,"status":"done","resolved":true,"cost_usd":2.0}]});
+        assert_eq!(decide_run(&run, &policy).verdict, Verdict::Pass);
+        run["status"] = json!("running");
+        assert_eq!(decide_run(&run, &policy).reasons, ["run_not_finalized"]);
+        run["status"] = json!("done");
+        run["results"][0]["failure"] = json!("infra_error");
+        assert_eq!(decide_run(&run, &policy).reasons, ["ungraded_attempt"]);
+        run["results"][0]["failure"] = json!(null);
+        run["results"][0]["cost_usd"] = json!(null);
+        let incomplete = decide_run(&run, &policy);
+        assert_eq!(incomplete.reasons, ["unpriced_attempt"]);
+        assert_eq!(incomplete.savings, None);
+        assert!(
+            incomplete
+                .models
+                .iter()
+                .all(|m| m.cost_per_task_usd.is_none() && m.share_of_reference.is_none())
+        );
+        run["models"][1]["name"] = json!("a");
+        assert_eq!(
+            decide_run(&run, &policy).reasons,
+            ["unknown_or_ambiguous_model"]
+        );
+    }
 
     fn cell(task: &str, model: &str, resolved: bool, cost: f64) -> Cell {
         Cell {

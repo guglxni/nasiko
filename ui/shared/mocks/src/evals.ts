@@ -493,6 +493,24 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
       runs.set(r.id, r)
       return HttpResponse.json({ data: runView(r) }, { status: 202 })
     }),
+    // The real numbers come from the server's gate (`nasiko_evals::switch`); this only shapes them.
+    http.get('/api/evals/runs/:id/decision', ({ params }) => {
+      const stop = gate()
+      if (stop) return stop
+      const r = runs.get(String(params.id))
+      if (!r) return notFound('no such run', 'not_found')
+      // This fixture has no settled Router ledger for a switch.
+      return HttpResponse.json({
+        data: {
+          verdict: 'insufficient_evidence',
+          reasons: ['unpriced_attempt'],
+          paired: 0,
+          models: [],
+          difference: null,
+          savings: null,
+        },
+      })
+    }),
     http.get('/api/evals/runs/:id', ({ params }) => {
       const stop = gate()
       if (stop) return stop
