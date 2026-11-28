@@ -675,7 +675,9 @@ function DatasetStep({
       {sessions ? <Status>{copy.dataset.outcomes(tasks, sessions)}</Status> : null}
       <div className="grid gap-4 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
         <PickBox
-          title={[copy.dataset.tasks, ...(dataset.languages ?? []).map(displayLanguage)].join(' · ')}
+          title={[copy.dataset.tasks, ...(dataset.languages ?? []).map(displayLanguage)].join(
+            ' · ',
+          )}
           hint={fromBenchmarks ? copy.dataset.benchmarkTasksHint : copy.dataset.tasksHint}
         >
           <ul className="flex max-h-80 flex-col overflow-y-auto">
