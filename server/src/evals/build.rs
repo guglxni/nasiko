@@ -261,7 +261,8 @@ fn read_gate_run(setup: Setup, outcome: &BatchOutcome, spec: &EnvSpec) -> Result
     }
     Ok(RunOutcome {
         built: outcome.stopped.is_none() && outcome.exit_code != Some(EXIT_BUILD),
-        results: testlog::parse(spec.log_parser, &outcome.logs),
+        results: testlog::parse_for_grading(spec.log_parser, &outcome.logs)
+            .map_err(anyhow::Error::msg)?,
     })
 }
 
