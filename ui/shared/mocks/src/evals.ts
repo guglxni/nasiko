@@ -500,8 +500,16 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
       const r = runs.get(String(params.id))
       if (!r) return notFound('no such run', 'not_found')
       // This fixture has no settled Router ledger for a switch.
-      return HttpResponse.json({data: {verdict: 'insufficient_evidence', reasons: ['unpriced_attempt'],
-        paired: 0, models: [], difference: null, savings: null}})
+      return HttpResponse.json({
+        data: {
+          verdict: 'insufficient_evidence',
+          reasons: ['unpriced_attempt'],
+          paired: 0,
+          models: [],
+          difference: null,
+          savings: null,
+        },
+      })
     }),
     http.get('/api/evals/runs/:id', ({ params }) => {
       const stop = gate()

@@ -243,7 +243,12 @@ export type Verdict = 'pass' | 'block' | 'insufficient_evidence'
 
 /** `GET /api/evals/runs/{id}/decision`: the same check as `nasiko eval gate`, computed by the server. */
 export interface EvalDecision {
-  models: {model: string; resolved: {value: number; low95: number; high95: number}; cost_per_task_usd: number | null; share_of_reference: number | null}[]
+  models: {
+    model: string
+    resolved: { value: number; low95: number; high95: number }
+    cost_per_task_usd: number | null
+    share_of_reference: number | null
+  }[]
   verdict: Verdict
   reasons: string[]
   /** Tasks both models attempted and were graded on. */
@@ -255,7 +260,14 @@ export interface EvalDecision {
 }
 
 export const decisionSchema = z.looseObject({
-  models: z.array(z.looseObject({model: z.string(), resolved: z.looseObject({value: z.number(), low95: z.number(), high95: z.number()}), cost_per_task_usd: z.number().nullable(), share_of_reference: z.number().nullable()})),
+  models: z.array(
+    z.looseObject({
+      model: z.string(),
+      resolved: z.looseObject({ value: z.number(), low95: z.number(), high95: z.number() }),
+      cost_per_task_usd: z.number().nullable(),
+      share_of_reference: z.number().nullable(),
+    }),
+  ),
   verdict: z.enum(['pass', 'block', 'insufficient_evidence']),
   reasons: z.array(z.string()),
   paired: z.number(),

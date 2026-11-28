@@ -345,18 +345,21 @@ export function EvalsPage({
   const source: Source = sessions.data.length ? 'sessions' : 'benchmarks'
   const fromBenchmarks = !!ds?.tasks.some((t) => t.benchmark_id)
   // The step asked for, unless what it shows isn't in the URL: then the last step that is.
-  const finishedRun = runQuery.data?.status === 'done' && runQuery.data.models.length > 1 ? runQuery.data : undefined
+  const finishedRun =
+    runQuery.data?.status === 'done' && runQuery.data.models.length > 1 ? runQuery.data : undefined
   const shown: Step =
-    step === STEP.decision && finishedRun ? STEP.decision :
-    step === STEP.compare && search.run
-      ? STEP.compare
-      : step !== STEP.source && search.dataset
-        ? STEP.dataset
-        : STEP.source
+    step === STEP.decision && finishedRun
+      ? STEP.decision
+      : step === STEP.compare && search.run
+        ? STEP.compare
+        : step !== STEP.source && search.dataset
+          ? STEP.dataset
+          : STEP.source
   const canOpen = (i: number) =>
     i === STEP.source ||
     (i === STEP.dataset && !!search.dataset) ||
-    (i === STEP.compare && !!search.run) || (i === STEP.decision && !!finishedRun)
+    (i === STEP.compare && !!search.run) ||
+    (i === STEP.decision && !!finishedRun)
   // Sessions need a server that runs evals and keeps chat history; unknown yet, the server decides.
   const canBuild = !setup.data || (setup.data.runner_available && setup.data.chat_history)
 
@@ -473,7 +476,9 @@ export function EvalsPage({
           )}
           {startRun.isError ? <Failed>{copy.runFailed}</Failed> : null}
         </>
-      ) : shown === STEP.decision && finishedRun ? <Decision key={finishedRun.id} run={finishedRun} /> : (
+      ) : shown === STEP.decision && finishedRun ? (
+        <Decision key={finishedRun.id} run={finishedRun} />
+      ) : (
         <>
           <StepHeading title={copy.results.title} />
           {runQuery.isPending || datasetQuery.isPending ? (
@@ -1055,7 +1060,9 @@ function Decision({ run }: { run: EvalRun }) {
         {pick(copy.decision.reference, reference, setReference)}
         {pick(copy.decision.candidate, candidate, setCandidate)}
       </div>
-      {same ? <Status>{copy.decision.chooseTwo}</Status> : decision.isPending ? (
+      {same ? (
+        <Status>{copy.decision.chooseTwo}</Status>
+      ) : decision.isPending ? (
         <PageLoader label={copy.loading} />
       ) : decision.isError ? (
         <LoadFailed title={copy.decision.loadFailed} retry={() => void decision.refetch()} />
@@ -1069,32 +1076,50 @@ function Decision({ run }: { run: EvalRun }) {
 export function DecisionResult({ d, models }: { d: EvalDecision; models: EvalRun['models'] }) {
   const pct = (v: number) => fmtPct(v * 100)
   return (
-        <div role="status" className="flex flex-col gap-1 text-sm">
-          <Badge variant={TONE[d.verdict]}>{copy.decision.verdict[d.verdict] ?? d.verdict}</Badge>
-          {d.models.map(m => <div key={m.model}>
-              <strong>{models.find(row => row.id === m.model)?.name ?? m.model}</strong>
-              <span> · {copy.decision.rate(pct(m.resolved.value), pct(m.resolved.low95), pct(m.resolved.high95))}</span>
-              <span> · {m.cost_per_task_usd === null ? copy.decision.missingPrice : copy.decision.perTask(money(m.cost_per_task_usd))}</span>
-              {m.share_of_reference !== null ? <span> · {copy.decision.share(pct(m.share_of_reference))}</span> : null}
-          </div>)}
-          <span>{copy.decision.paired(d.paired)}</span>
-          {d.difference ? (
-            <span>
-              {copy.decision.difference(
-                pct(d.difference.value),
-                pct(d.difference.low95),
-                pct(d.difference.high95),
-              )}
-            </span>
-          ) : null}
-          {d.savings !== null ? <span>{copy.decision.savings(pct(d.savings))}</span> : null}
-          {d.reasons.length ? (
-            <ul className="list-disc pl-5 text-muted-foreground">
-              {d.reasons.map((r) => (
-                <li key={r}>{copy.decision.reasons[r] ?? r}</li>
-              ))}
-            </ul>
+    <div role="status" className="flex flex-col gap-1 text-sm">
+      <Badge variant={TONE[d.verdict]}>{copy.decision.verdict[d.verdict] ?? d.verdict}</Badge>
+      {d.models.map((m) => (
+        <div key={m.model}>
+          <strong>{models.find((row) => row.id === m.model)?.name ?? m.model}</strong>
+          <span>
+            {' '}
+            ·{' '}
+            {copy.decision.rate(
+              pct(m.resolved.value),
+              pct(m.resolved.low95),
+              pct(m.resolved.high95),
+            )}
+          </span>
+          <span>
+            {' '}
+            ·{' '}
+            {m.cost_per_task_usd === null
+              ? copy.decision.missingPrice
+              : copy.decision.perTask(money(m.cost_per_task_usd))}
+          </span>
+          {m.share_of_reference !== null ? (
+            <span> · {copy.decision.share(pct(m.share_of_reference))}</span>
           ) : null}
         </div>
+      ))}
+      <span>{copy.decision.paired(d.paired)}</span>
+      {d.difference ? (
+        <span>
+          {copy.decision.difference(
+            pct(d.difference.value),
+            pct(d.difference.low95),
+            pct(d.difference.high95),
+          )}
+        </span>
+      ) : null}
+      {d.savings !== null ? <span>{copy.decision.savings(pct(d.savings))}</span> : null}
+      {d.reasons.length ? (
+        <ul className="list-disc pl-5 text-muted-foreground">
+          {d.reasons.map((r) => (
+            <li key={r}>{copy.decision.reasons[r] ?? r}</li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   )
 }
