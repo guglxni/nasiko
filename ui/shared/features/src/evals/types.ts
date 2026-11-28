@@ -94,6 +94,7 @@ export interface EvalModel {
 }
 
 export interface EvalDataset {
+  languages?: string[] | undefined
   id: string
   status: DatasetStatus
   progress: { done: number; total: number }
@@ -200,6 +201,7 @@ export const benchmarksSchema = z.looseObject({
 })
 
 export const datasetSchema = z.looseObject({
+  languages: z.array(z.string()).optional(),
   id: z.string(),
   status: z.enum(['harvesting', 'preparing', 'ready', 'failed']),
   progress: z.looseObject({ done: z.number(), total: z.number() }),

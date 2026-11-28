@@ -4,6 +4,8 @@
 //! Only first attempts count, paired by task. A run with an unfinished or unpriced attempt is
 //! not evidence either way, and neither is one with too few paired tasks.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::report::{Rate, mean_with_range};
@@ -71,23 +73,51 @@ pub struct Decision {
     pub reference_usd: f64,
 }
 
-pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
-    let first = |model: &str, task: &str| cells.iter().find(|c| c.model == model && c.task == task);
-    let mut tasks: Vec<&str> = cells
-        .iter()
-        .filter(|c| c.model == policy.candidate || c.model == policy.reference)
-        .map(|c| c.task.as_str())
-        .collect();
-    tasks.sort_unstable();
-    tasks.dedup();
+pub fn insufficient(reason: &'static str) -> Decision {
+    Decision {
+        verdict: Verdict::InsufficientEvidence,
+        reasons: vec![reason],
+        paired: 0,
+        difference: None,
+        savings: None,
+        candidate_usd: 0.0,
+        reference_usd: 0.0,
+    }
+}
 
+pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
+    if policy.candidate.trim().is_empty()
+        || policy.reference.trim().is_empty()
+        || policy.candidate == policy.reference
+        || policy.min_tasks == 0
+        || !(0.0..=1.0).contains(&policy.max_quality_loss)
+        || !(0.0..=1.0).contains(&policy.min_savings)
+    {
+        return insufficient("invalid_policy");
+    }
+    let mut by_task: BTreeMap<&str, [Option<&Cell>; 2]> = BTreeMap::new();
+    for row in cells {
+        let arm = if row.model == policy.candidate {
+            0
+        } else if row.model == policy.reference {
+            1
+        } else {
+            continue;
+        };
+        if row.task.trim().is_empty() {
+            return insufficient("missing_task_id");
+        }
+        if by_task.entry(&row.task).or_default()[arm]
+            .replace(row)
+            .is_some()
+        {
+            return insufficient("duplicate_first_attempt");
+        }
+    }
     let mut reasons = Vec::new();
     let (mut differences, mut candidate_usd, mut reference_usd) = (Vec::new(), 0.0, 0.0);
-    for task in tasks {
-        let (Some(cand), Some(refr)) = (
-            first(&policy.candidate, task),
-            first(&policy.reference, task),
-        ) else {
+    for pair in by_task.into_values() {
+        let [Some(cand), Some(refr)] = pair else {
             reasons.push("unpaired_task");
             continue;
         };
@@ -96,13 +126,16 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
             continue;
         };
         match (cand.cost_usd, refr.cost_usd) {
-            (Some(cc), Some(rc)) => {
+            (Some(cc), Some(rc)) if cc.is_finite() && rc.is_finite() && cc >= 0.0 && rc >= 0.0 => {
                 candidate_usd += cc;
                 reference_usd += rc;
             }
             _ => reasons.push("unpriced_attempt"),
         }
         differences.push(f64::from(u8::from(c)) - f64::from(u8::from(r)));
+    }
+    if !candidate_usd.is_finite() || !reference_usd.is_finite() {
+        return insufficient("invalid_price_total");
     }
     let paired = differences.len() as u32;
     if paired < policy.min_tasks.max(1) {
@@ -114,7 +147,11 @@ pub fn decide(cells: &[Cell], policy: &Policy) -> Decision {
     reasons.sort_unstable();
     reasons.dedup();
     let difference = (!differences.is_empty()).then(|| mean_with_range(&differences));
-    let savings = (reference_usd > 0.0).then(|| 1.0 - candidate_usd / reference_usd);
+    let savings =
+        (reasons.is_empty() && reference_usd > 0.0).then(|| 1.0 - candidate_usd / reference_usd);
+    if savings.is_some_and(|v| !v.is_finite()) {
+        return insufficient("invalid_price_total");
+    }
     let decision = |verdict, reasons| Decision {
         verdict,
         reasons,
@@ -234,6 +271,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn refuses_invalid_thresholds_identity_duplicates_and_negative_charges() {
+        let mut p = policy();
+        p.min_savings = f64::NAN;
+        assert_eq!(decide(&run(), &p).verdict, Verdict::InsufficientEvidence);
+        p = policy();
+        p.candidate = p.reference.clone();
+        assert_eq!(decide(&run(), &p).reasons, ["invalid_policy"]);
+        let mut cells = run();
+        cells.push(cells[0].clone());
+        assert_eq!(
+            decide(&cells, &policy()).reasons,
+            ["duplicate_first_attempt"]
+        );
+        cells.pop();
+        cells[0].cost_usd = Some(-1.0);
+        let d = decide(&cells, &policy());
+        assert_eq!(d.verdict, Verdict::InsufficientEvidence);
+        assert_eq!(d.savings, None);
+    }
     #[test]
     fn other_models_in_the_run_do_not_count() {
         let mut cells = run();

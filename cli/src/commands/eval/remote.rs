@@ -642,30 +642,7 @@ pub fn report(id: &str, format: &str) -> Result<()> {
 /// insufficient evidence), so a deploy script can stop on it.
 pub fn gate(id: &str, mut policy: nasiko_evals::switch::Policy, json: bool) -> Result<()> {
     let run = get(&format!("/evals/runs/{}", encode(id)))?;
-    let model_id = |wanted: &str| {
-        run["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|m| m["name"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted))
-            .and_then(|m| m["id"].as_str().map(str::to_string))
-            .with_context(|| format!("run {id} has no model {wanted:?}"))
-    };
-    policy.candidate = model_id(&policy.candidate)?;
-    policy.reference = model_id(&policy.reference)?;
-    let cells: Vec<nasiko_evals::switch::Cell> = run["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["attempt"].as_i64() == Some(1))
-        .map(|r| nasiko_evals::switch::Cell {
-            task: text(&r["task_id"]),
-            model: text(&r["model_id"]),
-            resolved: r["resolved"].as_bool(),
-            cost_usd: r["cost_usd"].as_f64(),
-        })
-        .collect();
-    let decision = nasiko_evals::switch::decide(&cells, &policy);
+    let decision = gate_decision(&run, &mut policy);
     if json {
         println!("{}", serde_json::to_string_pretty(&decision)?);
     } else {
@@ -695,6 +672,62 @@ pub fn gate(id: &str, mut policy: nasiko_evals::switch::Policy, json: bool) -> R
         );
     }
     std::process::exit(decision.verdict.exit_code());
+}
+
+fn gate_decision(
+    run: &Value,
+    policy: &mut nasiko_evals::switch::Policy,
+) -> nasiko_evals::switch::Decision {
+    use nasiko_evals::switch::{Cell, decide, insufficient};
+    if run["status"] != "done" || !run["report"].is_object() {
+        return insufficient("run_not_finalized");
+    }
+    let model_id = |wanted: &str| {
+        let mut matches = run["models"]
+            .as_array()?
+            .iter()
+            .filter(|m| m["name"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted));
+        let id = matches.next()?["id"].as_str()?;
+        matches.next().is_none().then(|| id.to_string())
+    };
+    let (Some(candidate), Some(reference)) =
+        (model_id(&policy.candidate), model_id(&policy.reference))
+    else {
+        return insufficient("unknown_or_ambiguous_model");
+    };
+    policy.candidate = candidate;
+    policy.reference = reference;
+    let Some(results) = run["results"].as_array() else {
+        return insufficient("missing_results");
+    };
+    let mut cells = Vec::new();
+    for r in results {
+        let Some(model) = r["model_id"].as_str() else {
+            return insufficient("missing_model_id");
+        };
+        if model != policy.reference && model != policy.candidate {
+            continue;
+        }
+        let Some(attempt) = r["attempt"].as_u64().filter(|v| *v > 0) else {
+            return insufficient("missing_attempt_number");
+        };
+        if attempt != 1 {
+            continue;
+        }
+        let Some(task) = r["task_id"].as_str() else {
+            return insufficient("missing_task_id");
+        };
+        if r["status"] != "done" || r["failure"] == "infra_error" || !r["error"].is_null() {
+            return insufficient("ungraded_attempt");
+        }
+        cells.push(Cell {
+            task: task.to_string(),
+            model: model.to_string(),
+            resolved: r["resolved"].as_bool(),
+            cost_usd: r["cost_usd"].as_f64(),
+        });
+    }
+    decide(&cells, policy)
 }
 
 /// The report's summary as a table, then each model's headline.

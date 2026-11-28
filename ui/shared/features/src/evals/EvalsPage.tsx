@@ -655,6 +655,10 @@ function PickBox({ title, hint, children }: { title: string; hint: string; child
   )
 }
 
+function displayLanguage(language: string) {
+  return Object.hasOwn(copy.dataset.language, language) ? copy.dataset.language[language] : language
+}
+
 /** The dataset while it is built, why it failed, or its tasks and models to pick from. */
 function DatasetStep({
   dataset,
@@ -680,7 +684,9 @@ function DatasetStep({
       {sessions ? <Status>{copy.dataset.outcomes(tasks, sessions)}</Status> : null}
       <div className="grid gap-4 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
         <PickBox
-          title={copy.dataset.tasks}
+          title={[copy.dataset.tasks, ...(dataset.languages ?? []).map(displayLanguage)].join(
+            ' · ',
+          )}
           hint={fromBenchmarks ? copy.dataset.benchmarkTasksHint : copy.dataset.tasksHint}
         >
           <ul className="flex max-h-80 flex-col overflow-y-auto">
@@ -724,7 +730,7 @@ function DatasetStep({
                   <span className="min-w-0 truncate">{t.title}</span>
                   <span className="ml-auto shrink-0 text-xs text-muted-foreground">
                     {t.repo ? `${t.repo} · ` : ''}
-                    {t.language ? `${copy.dataset.language[t.language] ?? t.language} · ` : ''}
+                    {t.language ? `${displayLanguage(t.language)} · ` : ''}
                     {copy.dataset.status[t.status] ?? t.status}
                     {t.reject_reason ? ` · ${t.reject_reason}` : ''}
                   </span>
