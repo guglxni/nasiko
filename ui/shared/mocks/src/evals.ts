@@ -492,6 +492,35 @@ export function evalsHandlers(ctx: EvalsCtx): HttpHandler[] {
       runs.set(r.id, r)
       return HttpResponse.json({ data: runView(r) }, { status: 202 })
     }),
+    // The real numbers come from the server's gate (`nasiko_evals::switch`); this only shapes them.
+    http.get('/api/evals/runs/:id/decision', ({ params, request }) => {
+      const stop = gate()
+      if (stop) return stop
+      const r = runs.get(String(params.id))
+      if (!r) return notFound('no such run', 'not_found')
+      const q = new URL(request.url).searchParams
+      const firsts = runView(r).results
+      const of = (model: string | null, task: string) =>
+        firsts.find((x) => x.model_id === model && x.task_id === task)
+      const diffs = r.taskIds.flatMap((t) => {
+        const c = of(q.get('candidate'), t)
+        const ref = of(q.get('reference'), t)
+        return c?.resolved != null && ref?.resolved != null
+          ? [Number(c.resolved) - Number(ref.resolved)]
+          : []
+      })
+      const value = diffs.length ? diffs.reduce((a, b) => a + b, 0) / diffs.length : 0
+      const enough = diffs.length >= 10
+      return HttpResponse.json({
+        data: {
+          verdict: !enough ? 'insufficient_evidence' : value < -0.05 ? 'block' : 'pass',
+          reasons: !enough ? ['too_few_tasks'] : value < -0.05 ? ['quality_loss'] : [],
+          paired: diffs.length,
+          difference: diffs.length ? { value, low95: value - 0.1, high95: value + 0.1 } : null,
+          savings: 0.4,
+        },
+      })
+    }),
     http.get('/api/evals/runs/:id', ({ params }) => {
       const stop = gate()
       if (stop) return stop

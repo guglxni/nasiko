@@ -109,6 +109,31 @@ export const copy = {
     picked: (tasks: number, models: number) =>
       `${tasks} ${tasks === 1 ? 'task' : 'tasks'} × ${models} ${models === 1 ? 'model' : 'models'}`,
   },
+  decision: {
+    title: 'Decision',
+    hint: 'Can you switch to a cheaper model? Paired on the same tasks, with the router’s own cost.',
+    reference: 'Model in use',
+    candidate: 'Switch to',
+    verdict: {
+      pass: 'Switch keeps results',
+      block: 'Switch blocked: results would get worse',
+      insufficient_evidence: 'Not enough evidence to decide',
+    } as Record<string, string>,
+    paired: (n: number) => `${n} paired ${n === 1 ? 'task' : 'tasks'}`,
+    difference: (value: string, low: string, high: string) =>
+      `Resolved rate change ${value} (95% range ${low} to ${high})`,
+    savings: (value: string) => `Saving ${value}`,
+    reasons: {
+      quality_loss: 'The resolved rate could drop more than allowed.',
+      savings_below_minimum: 'It does not save enough.',
+      unpriced_attempt: 'An attempt has no router price yet.',
+      ungraded_attempt: 'An attempt is not graded yet.',
+      unpaired_task: 'A task was not attempted by both models.',
+      too_few_tasks: 'Too few paired tasks to tell.',
+      zero_reference_cost: 'The model in use cost nothing on these tasks.',
+    } as Record<string, string>,
+    loadFailed: "The decision couldn't load.",
+  },
   run: 'Run evals',
   running: 'Starting…',
   runFailed: "The evals couldn't run.",

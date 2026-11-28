@@ -24,6 +24,7 @@ import {
   fmtLatency,
   fmtLocalDateTime,
   fmtMoneyFine,
+  fmtPct,
   fmtShortDay,
 } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
@@ -33,6 +34,13 @@ import { asButton, Button } from '@nasiko/ui/primitives/button'
 import { Checkbox } from '@nasiko/ui/primitives/checkbox'
 import { Label } from '@nasiko/ui/primitives/label'
 import { Progress } from '@nasiko/ui/primitives/progress'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@nasiko/ui/primitives/select'
 import {
   Table,
   TableBody,
@@ -47,6 +55,7 @@ import {
   evalsKeys,
   useEvalBenchmarks,
   useEvalDataset,
+  useEvalDecision,
   useEvalRun,
   useEvalRuns,
   useEvalSessions,
@@ -998,6 +1007,75 @@ function Results({
         </Table>
       </ScrollTable>
       <p className="mt-2 text-xs text-muted-foreground">{copy.results.caption}</p>
+      {run.status === 'done' && run.models.length > 1 ? <Decision run={run} /> : null}
     </>
+  )
+}
+
+const TONE = { pass: 'success', block: 'destructive', insufficient_evidence: 'warning' } as const
+
+/** Whether switching from the model in use to another keeps results, as the server's gate decides. */
+function Decision({ run }: { run: EvalRun }) {
+  const [reference, setReference] = useState(run.models[0]!.id)
+  const [candidate, setCandidate] = useState(run.models[1]!.id)
+  const same = reference === candidate
+  const decision = useEvalDecision(run.id, candidate, reference, !same)
+  const pct = (v: number) => fmtPct(v * 100)
+  const pick = (label: string, value: string, set: (v: string) => void) => (
+    <div className="flex flex-col gap-1">
+      <Label>{label}</Label>
+      <Select value={value} onValueChange={set}>
+        <SelectTrigger size="sm" aria-label={label} className="w-56 max-w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {run.models.map((m) => (
+            <SelectItem key={m.id} value={m.id}>
+              {m.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  )
+  const d = decision.data
+  return (
+    <section aria-labelledby="evals-decision" className="mt-6 flex flex-col gap-3">
+      <h3 id="evals-decision" className="text-sm font-medium">
+        {copy.decision.title}
+      </h3>
+      <p className="text-sm text-muted-foreground">{copy.decision.hint}</p>
+      <div className="flex flex-wrap gap-4">
+        {pick(copy.decision.reference, reference, setReference)}
+        {pick(copy.decision.candidate, candidate, setCandidate)}
+      </div>
+      {same ? null : decision.isPending ? (
+        <PageLoader label={copy.loading} />
+      ) : decision.isError ? (
+        <LoadFailed title={copy.decision.loadFailed} retry={() => void decision.refetch()} />
+      ) : d ? (
+        <div role="status" className="flex flex-col gap-1 text-sm">
+          <Badge variant={TONE[d.verdict]}>{copy.decision.verdict[d.verdict] ?? d.verdict}</Badge>
+          <span>{copy.decision.paired(d.paired)}</span>
+          {d.difference ? (
+            <span>
+              {copy.decision.difference(
+                pct(d.difference.value),
+                pct(d.difference.low95),
+                pct(d.difference.high95),
+              )}
+            </span>
+          ) : null}
+          {d.savings !== null ? <span>{copy.decision.savings(pct(d.savings))}</span> : null}
+          {d.reasons.length ? (
+            <ul className="list-disc pl-5 text-muted-foreground">
+              {d.reasons.map((r) => (
+                <li key={r}>{copy.decision.reasons[r] ?? r}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
   )
 }

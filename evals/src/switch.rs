@@ -19,6 +19,11 @@ pub struct Cell {
     pub cost_usd: Option<f64>,
 }
 
+/// `nasiko eval gate` and the Evals page's defaults.
+pub const DEFAULT_MAX_QUALITY_LOSS: f64 = 0.05;
+pub const DEFAULT_MIN_SAVINGS: f64 = 0.0;
+pub const DEFAULT_MIN_TASKS: u32 = 10;
+
 /// What a switch must keep.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {

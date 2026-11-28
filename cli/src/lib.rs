@@ -1241,13 +1241,13 @@ pub enum EvalSubCommands {
         #[arg(long)]
         reference: String,
         /// Largest resolved-rate drop allowed, as a share; the 95% range's low end must stay above it
-        #[arg(long, default_value_t = 0.05)]
+        #[arg(long, default_value_t = nasiko_evals::switch::DEFAULT_MAX_QUALITY_LOSS)]
         max_quality_loss: f64,
         /// Smallest saving worth a switch, as a share of the reference's cost
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = nasiko_evals::switch::DEFAULT_MIN_SAVINGS)]
         min_savings: f64,
         /// Fewer paired tasks than this is no evidence
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = nasiko_evals::switch::DEFAULT_MIN_TASKS)]
         min_tasks: u32,
         #[arg(short = 'j', long)]
         json: bool,
