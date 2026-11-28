@@ -454,8 +454,8 @@ mod tests {
         task.base_commit = base.clone();
         task.environment_setup_commit = base;
         task.x_nasiko.gold_commit = gold;
-        task.patch = split.gold;
-        task.test_patch = split.test;
+        task.patch = diff::join(&split.gold);
+        task.test_patch = diff::join(&split.test);
         store.save_task(&task)?;
 
         // The container boundary replays controlled stdout, including one transient failure.
