@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum LogParserKind {
     Cargo,
+    Pytest,
 }
 
 impl LogParserKind {
@@ -17,6 +18,7 @@ impl LogParserKind {
     pub fn swebench_name(self) -> &'static str {
         match self {
             LogParserKind::Cargo => "parse_log_cargo",
+            LogParserKind::Pytest => "parse_log_pytest",
         }
     }
 }
@@ -36,7 +38,38 @@ pub type TestResults = BTreeMap<String, TestStatus>;
 pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
     match kind {
         LogParserKind::Cargo => parse_cargo(output),
+        LogParserKind::Pytest => parse_pytest(output),
     }
+}
+
+/// Reads the short summary of `pytest -rA` the way SWE-bench's `parse_log_pytest` does, so a
+/// dataset's test lists match what the public grader computes: a line starting with a status
+/// word names its test as the next whitespace-separated token (a `FAILED` line's ` - message`
+/// is folded in first), and a later line for the same name wins. `XFAIL` counts as passed and
+/// `ERROR` as failed, as SWE-bench grades them.
+fn parse_pytest(output: &str) -> TestResults {
+    const STATUSES: [(&str, TestStatus); 5] = [
+        ("FAILED", TestStatus::Failed),
+        ("PASSED", TestStatus::Passed),
+        ("SKIPPED", TestStatus::Ignored),
+        ("ERROR", TestStatus::Failed),
+        ("XFAIL", TestStatus::Passed),
+    ];
+    let mut results = TestResults::new();
+    for line in output.lines() {
+        let Some(&(word, status)) = STATUSES.iter().find(|(w, _)| line.starts_with(*w)) else {
+            continue;
+        };
+        let line = if word == "FAILED" {
+            line.replace(" - ", " ")
+        } else {
+            line.to_string()
+        };
+        if let Some(name) = line.split_whitespace().nth(1) {
+            results.insert(name.to_string(), status);
+        }
+    }
+    results
 }
 
 /// Reads `cargo test` output: `Running … (target/debug/deps/<bin>-<hash>)` or
@@ -120,5 +153,66 @@ test src/lib.rs - compress (line 10) ... ok
             Some(&TestStatus::Passed)
         );
         assert_eq!(r.len(), 5);
+    }
+
+    /// The short summary of a real `pytest -rA --tb=no` run (pytest 8.3).
+    const PYTEST_OUT: &str = "\
+..Fsxs                                                                    [100%]
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED tests/test_dates.py::test_parse
+PASSED tests/test_dates.py::TestRange::test_open[a b-1]
+SKIPPED [1] tests/test_dates.py:30: needs tz data
+XFAIL tests/test_dates.py::test_leap - known bug
+FAILED tests/test_dates.py::test_empty - ValueError: empty string
+ERROR tests/test_io.py::test_read - fixture 'tmp' not found
+ERROR tests/test_broken.py
+  PASSED tests/indented_is_not_a_summary_line.py::t
+XPASS tests/test_dates.py::test_flaky
+";
+
+    #[test]
+    fn reads_the_pytest_short_summary_like_swe_bench() {
+        let r = parse(LogParserKind::Pytest, PYTEST_OUT);
+        let status = |name: &str| r.get(name).copied();
+        assert_eq!(
+            status("tests/test_dates.py::test_parse"),
+            Some(TestStatus::Passed)
+        );
+        // A parametrised id keeps only its first token, exactly as SWE-bench reads it.
+        assert_eq!(
+            status("tests/test_dates.py::TestRange::test_open[a"),
+            Some(TestStatus::Passed)
+        );
+        assert_eq!(status("[1]"), Some(TestStatus::Ignored));
+        assert_eq!(
+            status("tests/test_dates.py::test_leap"),
+            Some(TestStatus::Passed)
+        );
+        assert_eq!(
+            status("tests/test_dates.py::test_empty"),
+            Some(TestStatus::Failed)
+        );
+        assert_eq!(
+            status("tests/test_io.py::test_read"),
+            Some(TestStatus::Failed)
+        );
+        assert_eq!(status("tests/test_broken.py"), Some(TestStatus::Failed));
+        assert_eq!(r.len(), 7, "{r:?}");
+    }
+
+    #[test]
+    fn a_later_pytest_line_for_the_same_test_wins() {
+        let r = parse(
+            LogParserKind::Pytest,
+            "FAILED tests/a.py::t - boom\nPASSED tests/a.py::t\n",
+        );
+        assert_eq!(r.get("tests/a.py::t"), Some(&TestStatus::Passed));
+    }
+
+    #[test]
+    fn parsers_keep_their_swe_bench_names() {
+        assert_eq!(LogParserKind::Cargo.swebench_name(), "parse_log_cargo");
+        assert_eq!(LogParserKind::Pytest.swebench_name(), "parse_log_pytest");
     }
 }
