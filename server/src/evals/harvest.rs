@@ -243,12 +243,15 @@ async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Resul
     if store::spec(&state.db, user, &forge.repo).await?.is_some() {
         return Ok(());
     }
-    let head = forge.default_branch.as_str();
-    let root = forge.root_files(head).await?;
+    let head = forge.head_commit().await?;
+    let mut root = forge.root_files(&head).await?;
+    if nasiko_evals::spec::needs_python_tree(&root) {
+        root = forge.python_layout(&head).await?;
+    }
     let mut files = BTreeMap::new();
     for name in nasiko_evals::spec::DETECT_FILES {
         if root.iter().any(|f| f == name)
-            && let Some(text) = forge.file_at(head, name).await?
+            && let Some(text) = forge.file_at(&head, name).await?
         {
             files.insert(name.to_string(), text);
         }
