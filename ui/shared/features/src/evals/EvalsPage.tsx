@@ -1028,8 +1028,8 @@ const TONE = { pass: 'success', block: 'destructive', insufficient_evidence: 'wa
 
 /** Whether switching from the model in use to another keeps results, as the server's gate decides. */
 function Decision({ run }: { run: EvalRun }) {
-  const [reference, setReference] = useState(run.models[0]!.id)
-  const [candidate, setCandidate] = useState(run.models[1]!.id)
+  const [reference, setReference] = useState(run.models[0]?.id ?? '')
+  const [candidate, setCandidate] = useState(run.models[1]?.id ?? '')
   const same = reference === candidate
   const decision = useEvalDecision(run.id, candidate, reference, !same)
   const pick = (label: string, value: string, set: (v: string) => void) => (
