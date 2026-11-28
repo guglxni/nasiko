@@ -1083,17 +1083,6 @@ pub async fn get_decision(
     let result: ApiResult<Response> = async {
         let user_id = user(&claims)?;
         let run = run_view(&state, user_id, id).await?;
-        let cells: Vec<switch::Cell> = run
-            .results
-            .iter()
-            .filter(|r| r.attempt == 1)
-            .map(|r| switch::Cell {
-                task: r.task_id.to_string(),
-                model: r.model_id.to_string(),
-                resolved: r.resolved,
-                cost_usd: r.cost_usd,
-            })
-            .collect();
         let policy = switch::Policy {
             candidate: query.candidate.to_string(),
             reference: query.reference.to_string(),
@@ -1103,7 +1092,8 @@ pub async fn get_decision(
             min_savings: query.min_savings.unwrap_or(switch::DEFAULT_MIN_SAVINGS),
             min_tasks: query.min_tasks.unwrap_or(switch::DEFAULT_MIN_TASKS),
         };
-        Ok(data(switch::decide(&cells, &policy)))
+        let evidence = serde_json::to_value(run).map_err(internal)?;
+        Ok(data(switch::decide_run(&evidence, &policy)))
     }
     .await;
     result.unwrap_or_else(IntoResponse::into_response)

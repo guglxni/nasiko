@@ -76,7 +76,7 @@ import {
 } from './logic'
 import type { EvalsSearch } from './search'
 import { evalSteps, STEP, type Source, type Step } from './steps'
-import type { EvalBenchmark, EvalDataset, EvalRun, EvalSession } from './types'
+import type { EvalDecision, EvalBenchmark, EvalDataset, EvalRun, EvalSession } from './types'
 
 /** ponytail: Claude Code is the one harness evals support; a harness step comes back with a second one. */
 const HARNESS = 'claude'
@@ -345,7 +345,9 @@ export function EvalsPage({
   const source: Source = sessions.data.length ? 'sessions' : 'benchmarks'
   const fromBenchmarks = !!ds?.tasks.some((t) => t.benchmark_id)
   // The step asked for, unless what it shows isn't in the URL: then the last step that is.
+  const finishedRun = runQuery.data?.status === 'done' && runQuery.data.models.length > 1 ? runQuery.data : undefined
   const shown: Step =
+    step === STEP.decision && finishedRun ? STEP.decision :
     step === STEP.compare && search.run
       ? STEP.compare
       : step !== STEP.source && search.dataset
@@ -354,7 +356,7 @@ export function EvalsPage({
   const canOpen = (i: number) =>
     i === STEP.source ||
     (i === STEP.dataset && !!search.dataset) ||
-    (i === STEP.compare && !!search.run)
+    (i === STEP.compare && !!search.run) || (i === STEP.decision && !!finishedRun)
   // Sessions need a server that runs evals and keeps chat history; unknown yet, the server decides.
   const canBuild = !setup.data || (setup.data.runner_available && setup.data.chat_history)
 
@@ -471,7 +473,7 @@ export function EvalsPage({
           )}
           {startRun.isError ? <Failed>{copy.runFailed}</Failed> : null}
         </>
-      ) : (
+      ) : shown === STEP.decision && finishedRun ? <Decision key={finishedRun.id} run={finishedRun} /> : (
         <>
           <StepHeading title={copy.results.title} />
           {runQuery.isPending || datasetQuery.isPending ? (
@@ -1013,7 +1015,6 @@ function Results({
         </Table>
       </ScrollTable>
       <p className="mt-2 text-xs text-muted-foreground">{copy.results.caption}</p>
-      {run.status === 'done' && run.models.length > 1 ? <Decision run={run} /> : null}
     </>
   )
 }
@@ -1026,7 +1027,6 @@ function Decision({ run }: { run: EvalRun }) {
   const [candidate, setCandidate] = useState(run.models[1]!.id)
   const same = reference === candidate
   const decision = useEvalDecision(run.id, candidate, reference, !same)
-  const pct = (v: number) => fmtPct(v * 100)
   const pick = (label: string, value: string, set: (v: string) => void) => (
     <div className="flex flex-col gap-1">
       <Label>{label}</Label>
@@ -1046,7 +1046,7 @@ function Decision({ run }: { run: EvalRun }) {
   )
   const d = decision.data
   return (
-    <section aria-labelledby="evals-decision" className="mt-6 flex flex-col gap-3">
+    <div className="flex flex-col gap-3">
       <h3 id="evals-decision" className="text-sm font-medium">
         {copy.decision.title}
       </h3>
@@ -1055,13 +1055,28 @@ function Decision({ run }: { run: EvalRun }) {
         {pick(copy.decision.reference, reference, setReference)}
         {pick(copy.decision.candidate, candidate, setCandidate)}
       </div>
-      {same ? null : decision.isPending ? (
+      {same ? <Status>{copy.decision.chooseTwo}</Status> : decision.isPending ? (
         <PageLoader label={copy.loading} />
       ) : decision.isError ? (
         <LoadFailed title={copy.decision.loadFailed} retry={() => void decision.refetch()} />
       ) : d ? (
+        <DecisionResult d={d} models={run.models} />
+      ) : null}
+    </div>
+  )
+}
+
+export function DecisionResult({ d, models }: { d: EvalDecision; models: EvalRun['models'] }) {
+  const pct = (v: number) => fmtPct(v * 100)
+  return (
         <div role="status" className="flex flex-col gap-1 text-sm">
           <Badge variant={TONE[d.verdict]}>{copy.decision.verdict[d.verdict] ?? d.verdict}</Badge>
+          {d.models.map(m => <div key={m.model}>
+              <strong>{models.find(row => row.id === m.model)?.name ?? m.model}</strong>
+              <span> · {copy.decision.rate(pct(m.resolved.value), pct(m.resolved.low95), pct(m.resolved.high95))}</span>
+              <span> · {m.cost_per_task_usd === null ? copy.decision.missingPrice : copy.decision.perTask(money(m.cost_per_task_usd))}</span>
+              {m.share_of_reference !== null ? <span> · {copy.decision.share(pct(m.share_of_reference))}</span> : null}
+          </div>)}
           <span>{copy.decision.paired(d.paired)}</span>
           {d.difference ? (
             <span>
@@ -1081,7 +1096,5 @@ function Decision({ run }: { run: EvalRun }) {
             </ul>
           ) : null}
         </div>
-      ) : null}
-    </section>
   )
 }
