@@ -279,7 +279,8 @@ impl GateCtx<'_> {
         let built = outcome.stopped.is_none() && outcome.exit_code != Some(EXIT_BUILD);
         Ok(RunOutcome {
             built,
-            results: testlog::parse(spec.log_parser, &log),
+            results: testlog::parse_for_grading(spec.log_parser, &log)
+                .map_err(anyhow::Error::msg)?,
         })
     }
 }

@@ -560,7 +560,10 @@ pub fn grade_patch(
     } else {
         outcome.exit_code
     };
-    Ok((exit, testlog::parse(spec.log_parser, &log)))
+    Ok((
+        exit,
+        testlog::parse_for_grading(spec.log_parser, &log).map_err(anyhow::Error::msg)?,
+    ))
 }
 
 fn outcome_word(g: &Grade) -> String {
