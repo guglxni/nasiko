@@ -856,6 +856,8 @@ function recordedSessionRow(r: ChatSessionRow, agentName: string): SessionSummar
   const turns = Math.ceil((r.message_count ?? 0) / 2)
   const end = r.updated_at ?? r.created_at
   return {
+    subagent_count: 0,
+    subagents: { turns: 0, tokens: null, cost: null },
     id: r.session_id,
     session_id: r.session_id,
     agent_id: agentName,
