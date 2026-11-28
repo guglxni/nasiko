@@ -20,11 +20,16 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
     let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
-        .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
-    let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+    let mut files = std::collections::BTreeMap::new();
+    for name in spec::DETECT_FILES {
+        if root.iter().any(|f| f == name)
+            && let Some(text) = repo.file_at("HEAD", name)?
+        {
+            files.insert(name.to_string(), text);
+        }
+    }
+    let mut spec = spec::propose(&repo.full_name(), &root, &files)
+        .context("this repository can't be built for evals")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&slug, &spec)?;
     Ok(spec)
@@ -348,7 +353,8 @@ mod tests {
             outcome(EXIT_BUILD, "error: could not compile"),
             outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
         ];
-        let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        let spec =
+            spec::propose("o/r", &["Cargo.toml".into()], &Default::default()).expect("rust");
         let task: TaskInstance =
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
         let limits = test_limits(&spec, 2048);
