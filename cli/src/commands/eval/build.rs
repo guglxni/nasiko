@@ -393,6 +393,127 @@ mod tests {
     }
 
     #[test]
+    fn python_repair_is_harvested_screened_and_frozen() -> Result<()> {
+        use super::super::{dataset, screen};
+        use nasiko_evals::{Difficulty, harvest};
+        use std::process::Command;
+
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("arithmetic");
+        fs::create_dir_all(project.join("tests"))?;
+        let git = |args: &[&str]| -> Result<()> {
+            let output = Command::new("git")
+                .current_dir(&project)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()?;
+            if !output.status.success() {
+                bail!("fixture git: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        fs::write(
+            project.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\n",
+        )?;
+        fs::write(project.join("requirements.txt"), "pytest==8.3.5\n")?;
+        fs::write(project.join("total.py"), "total = 1\n")?;
+        let test_path = project.join("tests/test_sum.py");
+        let original = "from total import total\n\ndef test_old(): assert total > 0\n";
+        fs::write(&test_path, original)?;
+        git(&["add", "."])?;
+        git(&["commit", "-qm", "base"])?;
+        let repo = Repo::open(&project)?;
+        let base = repo.head_commit()?;
+        fs::write(project.join("total.py"), "total = 2\n")?;
+        fs::write(
+            test_path,
+            format!(
+                "{original}\ndef test_fix(): assert total == 2\n\ndef test_order(): assert total > 0\n"
+            ),
+        )?;
+        git(&["commit", "-qam", "repair"])?;
+        let gold = repo.head_commit()?;
+
+        let store = Store::new(EvalLayout::new(temp.path().join("store")));
+        let spec = spec_detect(&store, &project)?;
+        let split = harvest::split_with(&repo.diff(&base, &gold)?, &spec.test_rules())?;
+        assert!(harvest::has_language_tests(&split, spec.language));
+        let mut task: TaskInstance = serde_json::from_str(include_str!("testdata/task.json"))?;
+        task.repo = repo.full_name();
+        task.base_commit = base.clone();
+        task.environment_setup_commit = base;
+        task.x_nasiko.gold_commit = gold;
+        task.patch = diff::join(&split.gold);
+        task.test_patch = diff::join(&split.test);
+        store.save_task(&task)?;
+
+        // The container boundary replays controlled stdout, including one transient failure.
+        let old = "PASSED tests/test_sum.py::test_old\n";
+        let run = |fixed, order| {
+            format!(
+                "{old}{fixed} tests/test_sum.py::test_fix\n{order} tests/test_sum.py::test_order\n"
+            )
+        };
+        let fake = FakeContainers::default();
+        *fake.outcomes.lock().unwrap() = vec![
+            outcome(0, old),
+            outcome(1, &run("FAILED", "PASSED")),
+            outcome(0, &run("PASSED", "PASSED")),
+            outcome(1, &run("FAILED", "FAILED")),
+            outcome(0, &run("PASSED", "PASSED")),
+        ];
+        let reports = build(
+            &store,
+            &fake,
+            &BuildArgs {
+                only: vec![],
+                runs: 2,
+            },
+        )?;
+        let Ok(GateVerdict::Reproducible(lists)) = &reports[0].verdict else {
+            bail!("unexpected gate: {:?}", reports[0].verdict);
+        };
+        assert_eq!(lists.flaky, ["tests/test_sum.py::test_order"]);
+        assert_eq!(lists.fail_to_pass, ["tests/test_sum.py::test_fix"]);
+        assert_eq!(lists.pass_to_pass, ["tests/test_sum.py::test_old"]);
+        let candidate = screen::needing_people(&store)?
+            .pop()
+            .context("awaiting screen")?;
+        assert_eq!(candidate.x_nasiko.test_scope, ["tests/test_sum.py"]);
+        assert_eq!(candidate.log_parser, "parse_log_pytest");
+        assert!(dataset::freeze(&store, "repairs").is_err());
+        screen::record_human_review(
+            &store,
+            candidate,
+            screen::HumanScores {
+                reviewer: "synthetic-fixture".into(),
+                clarity: 0,
+                test_validity: 0,
+                effort: Difficulty::Under15Min,
+                problems: vec![],
+            },
+        )?;
+        dataset::freeze(&store, "repairs")?;
+        let (_, frozen) = dataset::load(&store, "repairs@1")?;
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(frozen[0].x_nasiko.status, TaskStatus::Verified);
+        assert_eq!(frozen[0].fail_to_pass, lists.fail_to_pass);
+        assert_eq!(frozen[0].pass_to_pass, lists.pass_to_pass);
+        Ok(())
+    }
+
+    #[test]
     fn names_are_safe_for_docker() {
         assert_eq!(sanitize("repo__a1/b c"), "repo__a1-b-c");
     }
