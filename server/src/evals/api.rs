@@ -409,6 +409,10 @@ pub struct TaskView {
     pub id: Uuid,
     pub session_id: String,
     pub repo: String,
+    /// The repository's language (`rust` or `python`), from its build settings; `None` until
+    /// they exist.
+    #[schema(value_type = Option<String>)]
+    pub language: Option<nasiko_evals::spec::Language>,
     /// The task's request (the issue P1 wrote, else the person's first message), first line.
     pub title: String,
     /// `candidate`, `reproducible`, `verified` (runnable) or `rejected`.
@@ -444,7 +448,7 @@ async fn dataset_view(state: &AppState, user_id: Uuid, id: Uuid) -> ApiResult<Da
     let rows = store::tasks_of(&state.db, id).await.map_err(internal)?;
     let mut tasks = Vec::with_capacity(rows.len());
     for row in &rows {
-        tasks.push(task_view(state, row).await);
+        tasks.push(task_view(state, user_id, row).await);
     }
     let originals: BTreeSet<&str> = rows
         .iter()
@@ -479,8 +483,13 @@ async fn dataset_view(state: &AppState, user_id: Uuid, id: Uuid) -> ApiResult<Da
     })
 }
 
-async fn task_view(state: &AppState, row: &TaskRow) -> TaskView {
+async fn task_view(state: &AppState, user_id: Uuid, row: &TaskRow) -> TaskView {
     let task = &row.instance.0;
+    let language = store::spec(&state.db, user_id, &row.repo)
+        .await
+        .ok()
+        .flatten()
+        .map(|spec| spec.language);
     let source = &row.source.0;
     let latency_ms = source
         .task_messages
@@ -491,6 +500,7 @@ async fn task_view(state: &AppState, row: &TaskRow) -> TaskView {
         id: row.id,
         session_id: row.source_session_id.clone(),
         repo: row.repo.clone(),
+        language,
         title: task
             .problem_statement
             .lines()
@@ -705,7 +715,7 @@ pub async fn review_task(
             .await
             .map_err(internal)?;
         let row = users_task(&state, user_id, id).await?;
-        Ok(data(task_view(&state, &row).await))
+        Ok(data(task_view(&state, user_id, &row).await))
     }
     .await;
     result.unwrap_or_else(IntoResponse::into_response)

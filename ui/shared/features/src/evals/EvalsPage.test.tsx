@@ -52,6 +52,8 @@ describe('Evals (docs/superpowers/specs/2026-11-23-evals-design.md)', () => {
     expect(stepButton(copy.steps.dataset)).toHaveAttribute('aria-current', 'step')
     const run = screen.getByRole('button', { name: copy.run })
     await waitFor(() => expect(run).toBeEnabled(), T)
+    // Each task names its repository's language.
+    expect(within(dataset).getAllByText(/ · (Rust|Python) · /).length).toBeGreaterThan(0)
     const models = within(dataset)
       .getAllByRole('checkbox')
       .filter((c) => c.id.startsWith('model-'))

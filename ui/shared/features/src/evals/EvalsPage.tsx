@@ -715,6 +715,7 @@ function DatasetStep({
                   <span className="min-w-0 truncate">{t.title}</span>
                   <span className="ml-auto shrink-0 text-xs text-muted-foreground">
                     {t.repo ? `${t.repo} · ` : ''}
+                    {t.language ? `${copy.dataset.language[t.language] ?? t.language} · ` : ''}
                     {copy.dataset.status[t.status] ?? t.status}
                     {t.reject_reason ? ` · ${t.reject_reason}` : ''}
                   </span>

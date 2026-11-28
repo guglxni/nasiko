@@ -192,6 +192,7 @@ function tasksOf(sessionId: string, original: string): EvalTask[] {
       id: `${sessionId}:${j}`,
       session_id: sessionId,
       repo: repoOf(sessionId),
+      language: repoOf(sessionId) === 'acme/billing' ? 'python' : 'rust',
       title: PROMPTS[(h + j) % PROMPTS.length]!,
       status: rejected ? 'rejected' : 'verified',
       stage: 'done',

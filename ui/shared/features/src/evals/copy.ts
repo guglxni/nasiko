@@ -105,6 +105,7 @@ export const copy = {
       verified: 'Verified',
       rejected: 'Not usable',
     } as Record<string, string>,
+    language: { rust: 'Rust', python: 'Python' } as Record<string, string>,
     picked: (tasks: number, models: number) =>
       `${tasks} ${tasks === 1 ? 'task' : 'tasks'} × ${models} ${models === 1 ? 'model' : 'models'}`,
   },
