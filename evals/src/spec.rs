@@ -27,8 +27,7 @@ pub struct EnvSpec {
     /// Globs of test files.
     pub test_paths: Vec<String>,
     /// Globs of files that decide how the tests run (runner config, dependency locks, modules
-    /// that shadow the runner). A fix that changes one is no task, and an agent's change to one
-    /// is dropped before grading, as its test edits are.
+    /// that shadow the runner). A change to one invalidates the task or the entire candidate.
     #[serde(default)]
     pub protected_paths: Vec<String>,
     pub log_parser: LogParserKind,
@@ -221,26 +220,7 @@ fn propose_python(
             "**/test_*.py".into(),
             "**/*_test.py".into(),
         ],
-        protected_paths: [
-            "**/conftest.py",
-            "pytest.ini",
-            "tox.ini",
-            "setup.cfg",
-            "setup.py",
-            "pyproject.toml",
-            "uv.lock",
-            "poetry.lock",
-            "requirements*.txt",
-            "**/*.pth",
-            "sitecustomize.py",
-            "usercustomize.py",
-            "pytest.py",
-            "pytest/**",
-            "_pytest/**",
-            "pluggy/**",
-        ]
-        .map(String::from)
-        .to_vec(),
+        protected_paths: python_protected_paths(),
         log_parser: LogParserKind::Pytest,
         timeout_secs: 1800,
         memory_mib: DEFAULT_MEMORY_MIB,
@@ -248,35 +228,103 @@ fn propose_python(
     })
 }
 
+fn python_protected_paths() -> Vec<String> {
+    [
+        "**/conftest.py",
+        "pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+        "setup.py",
+        "pyproject.toml",
+        "uv.lock",
+        "poetry.lock",
+        "requirements*.txt",
+        "**/*.pth",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "pytest.py",
+        "_pytest.py",
+        "pluggy.py",
+        "sitecustomize/**",
+        "usercustomize/**",
+        ".python-version",
+        "pytest/**",
+        "_pytest/**",
+        "pluggy/**",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 impl EnvSpec {
-    /// Which changed files are tests.
     pub fn test_rules(&self) -> TestPathRules {
         TestPathRules::from_globs(&self.test_paths)
     }
 
-    /// What an agent's patch loses before grading: test files and protected files.
-    pub fn ungraded_rules(&self) -> TestPathRules {
-        TestPathRules::from_globs(&[self.test_paths.as_slice(), self.protected_paths.as_slice()].concat())
+    /// Check both sides of a rename, including older Python specs saved before protected_paths.
+    pub fn protected_change<'a>(&self, files: &'a [FileDiff]) -> Option<&'a str> {
+        let mut patterns = self.protected_paths.clone();
+        if self.language == Language::Python {
+            patterns.extend(python_protected_paths());
+        }
+        let rules = TestPathRules::from_globs(&patterns);
+        for file in files {
+            let paths = [file.old_path.as_deref(), file.new_path.as_deref()];
+            if self.language == Language::Python
+                && (paths == [None, None]
+                    || file
+                        .text
+                        .lines()
+                        .take_while(|l| !l.starts_with("@@"))
+                        .any(|l| {
+                            l.contains("120000")
+                                && (l.starts_with("new file mode ")
+                                    || l.starts_with("old mode ")
+                                    || l.starts_with("new mode ")
+                                    || l.starts_with("deleted file mode ")
+                                    || l.starts_with("index "))
+                        }))
+            {
+                return Some(file.path());
+            }
+            for path in paths.into_iter().flatten() {
+                if rules.is_test(path)
+                    || (self.language == Language::Python && !portable_repo_path(path))
+                {
+                    return Some(path);
+                }
+            }
+        }
+        None
     }
+}
 
-    /// The first file of a fix that changes how the tests run, if any.
-    pub fn protected_change<'a>(&self, fix: &'a [FileDiff]) -> Option<&'a str> {
-        let rules = TestPathRules::from_globs(&self.protected_paths);
-        fix.iter().map(FileDiff::path).find(|p| rules.is_test(p))
-    }
+fn portable_repo_path(path: &str) -> bool {
+    !path.starts_with('-')
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | ".." | ".git")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
 }
 
 /// The pytest test scope of a task: the test modules its tests add or change (pytest collects
 /// `test_*.py` and `*_test.py`), or the whole `tests` folder when they change only helpers
 /// such as a `conftest.py`.
-pub fn python_test_scope(test_patch: &[FileDiff]) -> Vec<String> {
+pub fn python_test_scope(test_patch: &[FileDiff]) -> Option<Vec<String>> {
+    if test_patch.iter().any(|f| {
+        [f.old_path.as_deref(), f.new_path.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|p| !portable_repo_path(p))
+    }) {
+        return None;
+    }
     let mut modules: Vec<String> = test_patch
         .iter()
         .filter_map(|f| f.new_path.as_deref())
-        .filter(|p| {
-            let name = p.rsplit('/').next().unwrap_or(p);
-            name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
-        })
+        .filter(|p| is_pytest_module(p))
         .map(String::from)
         .collect();
     modules.sort();
@@ -284,7 +332,12 @@ pub fn python_test_scope(test_patch: &[FileDiff]) -> Vec<String> {
     if modules.is_empty() {
         modules.push("tests".into());
     }
-    modules
+    Some(modules)
+}
+
+pub(crate) fn is_pytest_module(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
 }
 
 /// Whether pytest's configured `testpaths` (if any) are exactly `tests`.
@@ -783,11 +836,11 @@ mod tests {
             file(None),
         ];
         assert_eq!(
-            python_test_scope(&patch),
+            python_test_scope(&patch).unwrap(),
             ["tests/test_b.py", "tests/unit/dates_test.py"]
         );
         assert_eq!(
-            python_test_scope(&[file(Some("tests/conftest.py"))]),
+            python_test_scope(&[file(Some("tests/conftest.py"))]).unwrap(),
             ["tests"]
         );
     }
@@ -814,10 +867,15 @@ mod tests {
                 Some(path),
                 "{path}"
             );
-            assert!(spec.ungraded_rules().is_test(path), "{path}");
+            let mut moved = file(Some("src/moved.py"));
+            moved.old_path = Some(path.to_string());
+            assert_eq!(spec.protected_change(&[moved]), Some(path));
         }
-        assert_eq!(spec.protected_change(&[file(Some("src/pkg/dates.py"))]), None);
-        assert!(!spec.ungraded_rules().is_test("src/pkg/dates.py"));
+        assert_eq!(
+            spec.protected_change(&[file(Some("src/pkg/dates.py"))]),
+            None
+        );
+        assert_eq!(python_test_scope(&[file(Some("tests/test name.py"))]), None);
         let rust = propose("o/r", &root(&["Cargo.toml"]), &texts(&[])).unwrap();
         assert_eq!(rust.protected_change(&[file(Some("Cargo.toml"))]), None);
     }

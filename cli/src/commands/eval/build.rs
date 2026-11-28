@@ -175,9 +175,8 @@ fn build_task(
 /// tests change ([`spec::task_test_scope`]).
 fn test_scope(repo: &Repo, env: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
     if env.language == spec::Language::Python {
-        return Ok(spec::python_test_scope(&diff::parse_unified(
-            &task.test_patch,
-        )?));
+        return spec::python_test_scope(&diff::parse_unified(&task.test_patch)?)
+            .context("unsupported Python test path");
     }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {

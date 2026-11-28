@@ -137,27 +137,43 @@ async fn draft_and_insert(
     }
     let gold = linked.last().sha.clone();
     let spec = store::spec(db, user, &forge.repo).await?;
-    let rules = spec.as_ref().map_or_else(TestPathRules::rust_default, |s| s.test_rules());
-    let mut split = harvest::split_with(&forge.diff(&base, &gold).await?, &rules)
-        .context("unreadable diff")?;
-    let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
-        versions.insert(
-            path.clone(),
-            FileVersions {
-                base: forge.file_at(&base, &path).await?,
-                gold: forge.file_at(&gold, &path).await?.unwrap_or_default(),
-            },
-        );
-    }
-    harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
-    if !harvest::has_tests(&split) {
-        return Err(skipped(Outcome::NoTests.label()));
+    let rules = spec
+        .as_ref()
+        .map_or_else(TestPathRules::rust_default, |s| s.test_rules());
+    let mut split =
+        harvest::split_with(&forge.diff(&base, &gold).await?, &rules).context("unreadable diff")?;
+    if spec
+        .as_ref()
+        .is_none_or(|s| s.language == nasiko_evals::spec::Language::Rust)
+    {
+        let mut versions = BTreeMap::new();
+        for path in harvest::inline_test_paths(&split) {
+            versions.insert(
+                path.clone(),
+                FileVersions {
+                    base: forge.file_at(&base, &path).await?,
+                    gold: forge.file_at(&gold, &path).await?.unwrap_or_default(),
+                },
+            );
+        }
+        harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
     }
     let harness = spec
         .as_ref()
-        .and_then(|s| s.protected_change(&split.gold))
+        .and_then(|s| {
+            s.protected_change(&split.gold)
+                .or_else(|| s.protected_change(&split.test))
+        })
         .map(String::from);
+    if harness.is_none()
+        && !harvest::has_language_tests(
+            &split,
+            spec.as_ref()
+                .map_or(nasiko_evals::spec::Language::Rust, |s| s.language),
+        )
+    {
+        return Err(skipped(Outcome::NoTests.label()));
+    }
     let mut task = harvest::draft_task(&forge.repo, linked, split);
     if task.patch.len() + task.test_patch.len() > MAX_PATCH_BYTES {
         return Err(skipped("too_large"));
@@ -172,8 +188,9 @@ async fn draft_and_insert(
         "done"
     } else if let Some(path) = harness {
         task.x_nasiko.status = TaskStatus::Rejected;
-        task.x_nasiko.reject_reason =
-            Some(format!("unsupported: the fix changes how the tests run ({path})"));
+        task.x_nasiko.reject_reason = Some(format!(
+            "protected_patch_path: the fix changes the runner or an unsupported path ({path})"
+        ));
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"

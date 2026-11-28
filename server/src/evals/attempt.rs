@@ -184,7 +184,19 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         record.as_ref().is_some_and(|r| r.hit_step_limit),
     );
     let raw = outcome.output_text(agent::PATCH_FILE).unwrap_or_default();
-    let model_patch = graded_patch(state, job.user_id, task, &spec, &raw).await?;
+    let files = diff::parse_unified(&raw).context("the agent's diff is unreadable")?;
+    let rejected = spec.protected_change(&files).is_some();
+    let model_patch = if rejected {
+        String::new()
+    } else {
+        graded_patch(
+            state,
+            job.user_id,
+            task,
+            diff::without_tests(files, &spec.test_rules()),
+        )
+        .await?
+    };
 
     let mut artifacts = BTreeMap::new();
     let agent_log = format!(
@@ -218,14 +230,18 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         (graded.exit_code, results)
     };
-    let grade = grade::grade(&GradeInput {
-        fail_to_pass: &task.fail_to_pass,
-        pass_to_pass: &task.pass_to_pass,
-        agent_exit: exit,
-        patch_is_empty: model_patch.trim().is_empty(),
-        script_exit,
-        results: &results,
-    });
+    let grade = if rejected {
+        grade::rejected_patch(&task.fail_to_pass, &task.pass_to_pass)
+    } else {
+        grade::grade(&GradeInput {
+            fail_to_pass: &task.fail_to_pass,
+            pass_to_pass: &task.pass_to_pass,
+            agent_exit: exit,
+            patch_is_empty: model_patch.trim().is_empty(),
+            script_exit,
+            results: &results,
+        })
+    };
     let record = AttemptRecord {
         instance_id: task.instance_id.clone(),
         model: model_name(&run.models.0, attempt.model_id),
@@ -247,13 +263,8 @@ async fn graded_patch(
     state: &AppState,
     user_id: Uuid,
     task: &nasiko_evals::TaskInstance,
-    spec: &nasiko_evals::spec::EnvSpec,
-    raw: &str,
+    files: Vec<diff::FileDiff>,
 ) -> Result<String> {
-    let files = diff::without_tests(
-        diff::parse_unified(raw).context("the agent's diff is unreadable")?,
-        &spec.ungraded_rules(),
-    );
     let paths = harvest::graded_paths(&files);
     let base_texts = if paths.is_empty() {
         BTreeMap::new()

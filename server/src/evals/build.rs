@@ -45,7 +45,7 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
     let Some(scope) = test_scope(&forge, &spec, &task).await? else {
         task.x_nasiko.status = TaskStatus::Rejected;
         task.x_nasiko.reject_reason =
-            Some("build: no Cargo package owns the task's files, so it has no tests to run".into());
+            Some("build: no supported test scope for the task files".into());
         store::save_task(&state.db, row.id, &task, "done").await?;
         return Ok(());
     };
@@ -128,9 +128,9 @@ async fn test_scope(
     task: &TaskInstance,
 ) -> Result<Option<Vec<String>>> {
     if env.language == spec::Language::Python {
-        return Ok(Some(spec::python_test_scope(&diff::parse_unified(
+        return Ok(spec::python_test_scope(&diff::parse_unified(
             &task.test_patch,
-        )?)));
+        )?));
     }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
