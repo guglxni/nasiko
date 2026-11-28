@@ -262,8 +262,6 @@ function sessionSummary(
     id: s.session_id,
     session_id: s.session_id,
     agent_id: agentName,
-    subagent_count: 0,
-    subagents: { turns: 0, tokens: null, cost: null },
     // No requests in the window means nothing says this session succeeded.
     status: !traces.length ? null : failedFlows > 0 ? ('failed' as const) : ('ok' as const),
     failed_flows: failedFlows,
@@ -345,7 +343,6 @@ export function sessionDetail(seed: Seed, s: MockSession): SessionDetail {
   })
   return {
     id: s.session_id,
-    subagents: [],
     session_id: s.session_id,
     title: s.title,
     agent_name: s.agent.deleted ? null : s.agent.name,

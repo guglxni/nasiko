@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import { childRun, costWithSubagents, detailSubagents, rowSubagents } from './sessions'
 import type { SessionDetail, SessionSummary } from './types'
 
-// These fixtures deliberately exercise older and malformed wire records.
 const row = (extra: Record<string, unknown> = {}) =>
   ({
     id: 's1',
@@ -18,7 +17,7 @@ const row = (extra: Record<string, unknown> = {}) =>
     token_usage: { total: 1_200 },
     cost_summary: { total: { cost: 0.5 } },
     ...extra,
-  }) as unknown as SessionSummary
+  }) as SessionSummary
 
 const detail = (extra: Record<string, unknown> = {}) =>
   ({ session_id: 's1', traces: [], ...extra }) as unknown as SessionDetail

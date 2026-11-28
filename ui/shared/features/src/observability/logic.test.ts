@@ -34,8 +34,6 @@ const row = (id: string, o: Partial<SessionSummary> = {}): SessionSummary => ({
   id,
   session_id: id,
   agent_id: 'seed-a',
-  subagent_count: 0,
-  subagents: { turns: 0, tokens: null, cost: null },
   status: 'ok',
   failed_flows: 0,
   flow_count: 0,

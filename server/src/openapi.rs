@@ -416,9 +416,6 @@ pub fn merged_spec() -> utoipa::openapi::OpenApi {
 mod tests {
     use super::*;
 
-    /// Building the spec walks every registered schema; a self-referential
-    /// schema without `#[schema(no_recursion)]` overflows the stack here
-    /// instead of at server startup.
     #[test]
     fn evals_session_schema_does_not_replace_observability_sessions() {
         let doc = serde_json::to_value(merged_spec()).expect("serialize schema");
@@ -439,6 +436,9 @@ mod tests {
         );
     }
 
+    /// Building the spec walks every registered schema; a self-referential
+    /// schema without `#[schema(no_recursion)]` overflows the stack here
+    /// instead of at server startup.
     #[test]
     fn full_spec_builds() {
         let spec = merged_spec();
