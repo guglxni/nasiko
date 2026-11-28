@@ -80,37 +80,79 @@ fn parse_pytest(output: &str) -> TestResults {
     results
 }
 
-/// Check that the public grader can address every observed pytest assertion unambiguously.
-/// Cargo keeps its existing parser. Skip-count summaries and XPASS create no public test ID.
+/// Exact pytest observations before converting to the SWE-bench key format.
+#[derive(Debug, Default, PartialEq)]
+pub struct PytestSummary {
+    pub tests: TestResults,
+    pub collection_errors: Vec<String>,
+    pub contradictory: bool,
+}
+
+/// Pytest separates a reason from a node ID with " - ". Parameter labels may contain
+/// that delimiter, spaces and nested brackets.
+fn node_id(text: &str) -> &str {
+    let mut depth = 0usize;
+    for (pos, ch) in text.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ' ' if depth == 0 && text[pos..].starts_with(" - ") => return text[..pos].trim_end(),
+            _ => {}
+        }
+    }
+    text.trim_end()
+}
+
+pub fn pytest_summary(output: &str) -> PytestSummary {
+    let mut summary = PytestSummary::default();
+    for line in output.lines() {
+        let Some((word, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let status = match word {
+            "FAILED" | "ERROR" => TestStatus::Failed,
+            "PASSED" | "XFAIL" | "XPASS" => TestStatus::Passed,
+            "SKIPPED" => TestStatus::Ignored,
+            _ => continue,
+        };
+        let id = node_id(rest.trim_start());
+        if id.is_empty() || (word == "SKIPPED" && id.starts_with('[')) {
+            continue;
+        }
+        if word == "ERROR" && !id.contains("::") {
+            summary.collection_errors.push(id.to_string());
+            continue;
+        }
+        let stored = summary.tests.entry(id.to_string()).or_insert(status);
+        if *stored != status {
+            summary.contradictory = true;
+            if status == TestStatus::Failed || *stored == TestStatus::Failed {
+                *stored = TestStatus::Failed;
+            } else {
+                *stored = TestStatus::Ignored;
+            }
+        }
+    }
+    summary
+}
+
+/// Both replay entry points need identifiers that the published public grader can recheck.
 pub fn parse_for_grading(kind: LogParserKind, log: &str) -> Result<TestResults, &'static str> {
     if kind == LogParserKind::Cargo {
         return Ok(parse_cargo(log));
     }
-    let mut seen = BTreeMap::new();
-    for line in log.lines() {
-        let mut words = line.split_whitespace();
-        let (Some(status), Some(key)) = (words.next(), words.next()) else {
-            continue;
-        };
-        if !line.starts_with(status) || !matches!(status, "PASSED" | "FAILED" | "ERROR" | "XFAIL") {
-            continue;
-        }
-        if status == "ERROR" && !key.contains("::") {
-            return Err("pytest_collection_error");
-        }
-        // A public whitespace-delimited key cannot identify this parameter unambiguously.
-        if key.matches('[').count() != key.matches(']').count() {
-            return Err("pytest_nonportable_id");
-        }
-        let passes = status == "PASSED" || status == "XFAIL";
-        if seen
-            .insert(key, passes)
-            .is_some_and(|previous| previous != passes)
-        {
-            return Err("pytest_conflicting_outcomes");
-        }
+    let native = pytest_summary(log);
+    if !native.collection_errors.is_empty() {
+        return Err("pytest_collection_error");
     }
-    Ok(parse_pytest(log))
+    if native.contradictory {
+        return Err("pytest_conflicting_outcomes");
+    }
+    let public = parse_pytest(log);
+    if public != native.tests {
+        return Err("pytest_nonportable_id");
+    }
+    Ok(public)
 }
 
 /// Reads `cargo test` output: `Running … (target/debug/deps/<bin>-<hash>)` or
@@ -264,8 +306,33 @@ XPASS tests/test_dates.py::test_flaky
             assert_eq!(parse(LogParserKind::Pytest, log), expected);
             assert_eq!(
                 parse_for_grading(LogParserKind::Pytest, log),
-                Err("pytest_nonportable_id")
+                Err("pytest_collection_error")
             );
+        }
+    }
+
+    #[test]
+    fn native_summary_retains_identity_collection_failures_and_the_worst_observation() {
+        let log = include_str!("../tests/fixtures/pytest/8.3.5.txt");
+        let summary = pytest_summary(log);
+        for id in ["a b", "a c"] {
+            assert_eq!(
+                summary.tests[&format!("tests/test_examples.py::test_with_spaces[{id}]")],
+                TestStatus::Passed
+            );
+        }
+        assert_eq!(summary.collection_errors, ["tests/test_collection.py"]);
+        assert_eq!(
+            summary.tests["tests/test_examples.py::test_unexpected"],
+            TestStatus::Passed
+        );
+        let name = "tests/example.py::TestNested::test_param[a - [b c]]";
+        for (first, second) in [("FAILED", "PASSED"), ("PASSED", "FAILED")] {
+            let s = pytest_summary(&format!(
+                "{first} {name} - run one\n{second} {name} - run two"
+            ));
+            assert_eq!(s.tests[name], TestStatus::Failed);
+            assert!(s.contradictory);
         }
     }
 
