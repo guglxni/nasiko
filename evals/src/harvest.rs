@@ -183,10 +183,12 @@ fn one_task(
 
 /// The linked commits' full diff (`first.parent..last`), split into fix and test files.
 pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
-    Ok(diff::split_tests(
-        diff::parse_unified(full_diff)?,
-        &TestPathRules::rust_default(),
-    ))
+    split_with(full_diff, &TestPathRules::rust_default())
+}
+
+/// [`split`] with a repository's own test rules ([`crate::spec::EnvSpec::test_rules`]).
+pub fn split_with(full_diff: &str, rules: &TestPathRules) -> Result<SplitPatch, DiffError> {
+    Ok(diff::split_tests(diff::parse_unified(full_diff)?, rules))
 }
 
 /// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.

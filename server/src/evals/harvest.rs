@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use nasiko_evals::harvest::{self, FileVersions, Linked, Outcome};
 use nasiko_evals::link;
-use nasiko_evals::{TaskSource, TaskStatus};
+use nasiko_evals::{TaskSource, TaskStatus, TestPathRules};
 use serde_json::json;
 
 use super::forge::Forge;
@@ -136,7 +136,12 @@ async fn draft_and_insert(
         return Err(skipped(Outcome::NoMatch.label()));
     }
     let gold = linked.last().sha.clone();
-    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
+    let spec = store::spec(db, user, &forge.repo).await?;
+    let rules = spec
+        .as_ref()
+        .map_or_else(TestPathRules::rust_default, |s| s.test_rules());
+    let mut split =
+        harvest::split_with(&forge.diff(&base, &gold).await?, &rules).context("unreadable diff")?;
     let mut versions = BTreeMap::new();
     for path in harvest::inline_test_paths(&split) {
         versions.insert(
@@ -151,17 +156,27 @@ async fn draft_and_insert(
     if !harvest::has_tests(&split) {
         return Err(skipped(Outcome::NoTests.label()));
     }
+    let harness = spec
+        .as_ref()
+        .and_then(|s| s.protected_change(&split.gold))
+        .map(String::from);
     let mut task = harvest::draft_task(&forge.repo, linked, split);
     if task.patch.len() + task.test_patch.len() > MAX_PATCH_BYTES {
         return Err(skipped("too_large"));
     }
     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
     let source = TaskSource::new(session, &linked.slice, &commits);
-    let spec = store::spec(db, user, &forge.repo).await?;
     let stage = if spec.is_none() {
         task.x_nasiko.status = TaskStatus::Rejected;
-        task.x_nasiko.reject_reason =
-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
+        task.x_nasiko.reject_reason = Some(
+            "unsupported: only Cargo (Rust) and pytest (Python) repositories can be built".into(),
+        );
+        "done"
+    } else if let Some(path) = harness {
+        task.x_nasiko.status = TaskStatus::Rejected;
+        task.x_nasiko.reject_reason = Some(format!(
+            "unsupported: the fix changes how the tests run ({path})"
+        ));
         "done"
     } else if dataset.rewriter_config_id.is_some() {
         "rewrite"
