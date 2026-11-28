@@ -19,11 +19,15 @@ use super::store::Store;
 pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
     let slug = repo.slug();
-    let root = repo.root_files("HEAD")?;
+    let head = repo.head_commit()?;
+    let mut root = repo.root_files(&head)?;
+    if spec::needs_python_tree(&root) {
+        root = repo.python_layout(&head)?;
+    }
     let mut files = std::collections::BTreeMap::new();
     for name in spec::DETECT_FILES {
         if root.iter().any(|f| f == name)
-            && let Some(text) = repo.file_at("HEAD", name)?
+            && let Some(text) = repo.file_at(&head, name)?
         {
             files.insert(name.to_string(), text);
         }

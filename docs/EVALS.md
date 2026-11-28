@@ -148,3 +148,5 @@ and model, rewriter, reviewers, control, limits); then `harvest --repo`, `rewrit
   in the sandbox and drop out of the lists.
 * Few sessions end in a single clean commit, so a meaningful score needs many sessions.
 * Attempt tags live with the router's hot usage rows (90 days).
+
+Python detection reads the tracked tree. A root tests directory is required. A file or symlink with that name is ineligible. A nested pyproject.toml or setup.py marks a multi-project tree as unsupported. A truncated remote tree cannot establish eligibility.
