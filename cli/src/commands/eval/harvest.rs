@@ -157,16 +157,17 @@ fn harvest_one(
         Err(outcome) => return Ok(Some((outcome, Vec::new()))),
     };
     let mut ids = Vec::new();
+    let mut outcome = Outcome::NoTests;
     for linked in tasks {
-        if let Some(id) = save_task(store, repo, &session, linked)? {
-            ids.push(id);
+        match save_task(store, repo, &session, linked)? {
+            Ok(id) => ids.push(id),
+            Err(Outcome::ProtectedPatchPath) => outcome = Outcome::ProtectedPatchPath,
+            Err(_) => {}
         }
     }
-    let outcome = if ids.is_empty() {
-        Outcome::NoTests
-    } else {
-        Outcome::Task
-    };
+    if !ids.is_empty() {
+        outcome = Outcome::Task;
+    }
     Ok(Some((outcome, ids)))
 }
 
@@ -176,30 +177,44 @@ fn save_task(
     repo: &Repo,
     session: &nasiko_evals::SessionRecord,
     linked: harvest::Linked,
-) -> Result<Option<String>> {
+) -> Result<Result<String, Outcome>> {
     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
     let spec = store.load_spec(&repo.slug())?;
     let rules = spec
         .as_ref()
         .map_or_else(TestPathRules::rust_default, |s| s.test_rules());
     let mut split = harvest::split_with(&repo.diff(&base, &gold)?, &rules)?;
-    let mut versions = BTreeMap::new();
-    for path in harvest::inline_test_paths(&split) {
-        versions.insert(
-            path.clone(),
-            FileVersions {
-                base: repo.file_at(&base, &path)?,
-                gold: repo.file_at(&gold, &path)?.unwrap_or_default(),
-            },
+    if spec
+        .as_ref()
+        .is_none_or(|s| s.language == nasiko_evals::spec::Language::Rust)
+    {
+        let mut versions = BTreeMap::new();
+        for path in harvest::inline_test_paths(&split) {
+            versions.insert(
+                path.clone(),
+                FileVersions {
+                    base: repo.file_at(&base, &path)?,
+                    gold: repo.file_at(&gold, &path)?.unwrap_or_default(),
+                },
+            );
+        }
+        harvest::split_inline_rust_tests(&mut split, &versions)?;
+    }
+    if let Some(path) = spec.as_ref().and_then(|s| {
+        s.protected_change(&split.gold)
+            .or_else(|| s.protected_change(&split.test))
+    }) {
+        eprintln!(
+            "protected_patch_path: the fix changes the runner or an unsupported path ({path})"
         );
+        return Ok(Err(Outcome::ProtectedPatchPath));
     }
-    harvest::split_inline_rust_tests(&mut split, &versions)?;
-    if !harvest::has_tests(&split) {
-        return Ok(None);
-    }
-    if let Some(path) = spec.as_ref().and_then(|s| s.protected_change(&split.gold)) {
-        eprintln!("skipped a task: the fix changes how the tests run ({path})");
-        return Ok(None);
+    if !harvest::has_language_tests(
+        &split,
+        spec.as_ref()
+            .map_or(nasiko_evals::spec::Language::Rust, |s| s.language),
+    ) {
+        return Ok(Err(Outcome::NoTests));
     }
     let task = harvest::draft_task(&repo.full_name(), &linked, split);
     let id = task.instance_id.clone();
@@ -217,7 +232,7 @@ fn save_task(
             candidates: linked.candidates,
         },
     )?;
-    Ok(Some(id))
+    Ok(Ok(id))
 }
 
 #[derive(Serialize)]

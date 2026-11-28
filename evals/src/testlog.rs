@@ -45,7 +45,7 @@ pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
 /// Reads the short summary of `pytest -rA` the way SWE-bench's `parse_log_pytest` does, so a
 /// dataset's test lists match what the public grader computes: a line starting with a status
 /// word names its test as the next whitespace-separated token (a `FAILED` line's ` - message`
-/// is folded in first), and a later line for the same name wins. `XFAIL` counts as passed and
+/// is folded in first), skip counts are omitted, and a later line for the same name wins. `XFAIL` counts as passed and
 /// `ERROR` as failed, as SWE-bench grades them.
 fn parse_pytest(output: &str) -> TestResults {
     const STATUSES: [(&str, TestStatus); 5] = [
@@ -66,10 +66,51 @@ fn parse_pytest(output: &str) -> TestResults {
             line.to_string()
         };
         if let Some(name) = line.split_whitespace().nth(1) {
+            if word == "SKIPPED"
+                && name
+                    .strip_prefix('[')
+                    .and_then(|v| v.strip_suffix(']'))
+                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+            {
+                continue;
+            }
             results.insert(name.to_string(), status);
         }
     }
     results
+}
+
+/// Check that the public grader can address every observed pytest assertion unambiguously.
+/// Cargo keeps its existing parser. Skip-count summaries and XPASS create no public test ID.
+pub fn parse_for_grading(kind: LogParserKind, log: &str) -> Result<TestResults, &'static str> {
+    if kind == LogParserKind::Cargo {
+        return Ok(parse_cargo(log));
+    }
+    let mut seen = BTreeMap::new();
+    for line in log.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(status), Some(key)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if !line.starts_with(status) || !matches!(status, "PASSED" | "FAILED" | "ERROR" | "XFAIL") {
+            continue;
+        }
+        if status == "ERROR" && !key.contains("::") {
+            return Err("pytest_collection_error");
+        }
+        // A public whitespace-delimited key cannot identify this parameter unambiguously.
+        if key.matches('[').count() != key.matches(']').count() {
+            return Err("pytest_nonportable_id");
+        }
+        let passes = status == "PASSED" || status == "XFAIL";
+        if seen
+            .insert(key, passes)
+            .is_some_and(|previous| previous != passes)
+        {
+            return Err("pytest_conflicting_outcomes");
+        }
+    }
+    Ok(parse_pytest(log))
 }
 
 /// Reads `cargo test` output: `Running … (target/debug/deps/<bin>-<hash>)` or
@@ -155,7 +196,7 @@ test src/lib.rs - compress (line 10) ... ok
         assert_eq!(r.len(), 5);
     }
 
-    /// The short summary of a real `pytest -rA --tb=no` run (pytest 8.3).
+    // Handwritten format edge cases. Captured pytest 7 and 8 summaries are tested below.
     const PYTEST_OUT: &str = "\
 ..Fsxs                                                                    [100%]
 ==================================== PASSES ====================================
@@ -184,7 +225,7 @@ XPASS tests/test_dates.py::test_flaky
             status("tests/test_dates.py::TestRange::test_open[a"),
             Some(TestStatus::Passed)
         );
-        assert_eq!(status("[1]"), Some(TestStatus::Ignored));
+        assert_eq!(status("[1]"), None);
         assert_eq!(
             status("tests/test_dates.py::test_leap"),
             Some(TestStatus::Passed)
@@ -198,7 +239,7 @@ XPASS tests/test_dates.py::test_flaky
             Some(TestStatus::Failed)
         );
         assert_eq!(status("tests/test_broken.py"), Some(TestStatus::Failed));
-        assert_eq!(r.len(), 7, "{r:?}");
+        assert_eq!(r.len(), 6, "{r:?}");
     }
 
     #[test]
@@ -208,6 +249,46 @@ XPASS tests/test_dates.py::test_flaky
             "FAILED tests/a.py::t - boom\nPASSED tests/a.py::t\n",
         );
         assert_eq!(r.get("tests/a.py::t"), Some(&TestStatus::Passed));
+    }
+
+    #[test]
+    fn captured_summaries_match_pinned_public_grader() {
+        let expected = serde_json::from_str::<TestResults>(include_str!(
+            "../tests/fixtures/pytest/public.json"
+        ))
+        .unwrap();
+        for log in [
+            include_str!("../tests/fixtures/pytest/7.4.4.txt"),
+            include_str!("../tests/fixtures/pytest/8.3.5.txt"),
+        ] {
+            assert_eq!(parse(LogParserKind::Pytest, log), expected);
+            assert_eq!(
+                parse_for_grading(LogParserKind::Pytest, log),
+                Err("pytest_nonportable_id")
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_or_contradictory_pytest_runs_cannot_qualify_or_grade() {
+        for (log, reason) in [
+            (
+                "ERROR tests/test_module.py - collection failed",
+                "pytest_collection_error",
+            ),
+            (
+                "FAILED tests/t.py::test_name - different\nPASSED tests/t.py::test_name",
+                "pytest_conflicting_outcomes",
+            ),
+            ("PASSED tests/t.py::test_p[a b]", "pytest_nonportable_id"),
+        ] {
+            assert_eq!(parse_for_grading(LogParserKind::Pytest, log), Err(reason));
+        }
+        let log = "PASSED tests/t.py::test_ok\nFAILED tests/t.py::test_no - reason";
+        assert_eq!(
+            parse_for_grading(LogParserKind::Pytest, log).unwrap(),
+            parse(LogParserKind::Pytest, log)
+        );
     }
 
     #[test]
