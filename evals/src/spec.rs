@@ -28,7 +28,7 @@ pub struct EnvSpec {
     pub test_paths: Vec<String>,
     /// Globs of files that decide how the tests run (runner config, dependency locks, modules
     /// that shadow the runner). A change to one invalidates the task or the entire candidate.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_paths: Vec<String>,
     pub log_parser: LogParserKind,
     /// Wall-clock limit for one test run.
@@ -134,6 +134,23 @@ pub fn propose(
     })
 }
 
+/// Keep root files, the real tests directory and any nested Python manifests.
+pub fn python_layout_entry(path: &str, mode: &str) -> bool {
+    if path == "tests" {
+        return mode == "040000";
+    }
+    let regular = matches!(mode, "100644" | "100755");
+    regular
+        && (!path.contains('/') || path.ends_with("/pyproject.toml") || path.ends_with("/setup.py"))
+}
+
+pub fn needs_python_tree(root: &[String]) -> bool {
+    !root.iter().any(|s| s == "Cargo.toml")
+        && root
+            .iter()
+            .any(|s| s == "pyproject.toml" || s == "setup.py")
+}
+
 /// One supported Python shape: a project file and `tests/` at the root, dependencies locked by
 /// uv, Poetry or requirements files, and pytest. Everything is installed into the image's own
 /// interpreter, so the eval commands need no virtualenv.
@@ -145,6 +162,12 @@ fn propose_python(
     let has = |name: &str| root_files.iter().any(|f| f == name);
     if !has("pyproject.toml") && !has("setup.py") {
         return Err(Unsupported::NoProjectFile);
+    }
+    if root_files
+        .iter()
+        .any(|s| s.ends_with("/pyproject.toml") || s.ends_with("/setup.py"))
+    {
+        return Err(Unsupported::UnsupportedWorkspace);
     }
     if !has("tests") {
         return Err(Unsupported::NoTestsDirectory);
@@ -765,6 +788,31 @@ mod tests {
                 &texts(&[("pyproject.toml", one_root)])
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn python_tree_checks_directory_modes_and_nested_projects() {
+        assert!(python_layout_entry("tests", "040000"));
+        assert!(!python_layout_entry("tests", "100644"));
+        assert!(!python_layout_entry("tests", "120000"));
+        assert!(python_layout_entry("packages/app/setup.py", "100644"));
+        assert!(!python_layout_entry("src/math.py", "100644"));
+        assert_eq!(
+            propose(
+                "o/r",
+                &root(&["setup.py", "tests", "uv.lock", "libs/sub/pyproject.toml"]),
+                &texts(&[])
+            ),
+            Err(Unsupported::UnsupportedWorkspace)
+        );
+        let rust = propose("o/r", &root(&["Cargo.toml"]), &texts(&[])).unwrap();
+        assert!(
+            !serde_json::to_value(rust)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("protected_paths")
         );
     }
 
