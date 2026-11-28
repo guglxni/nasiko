@@ -214,7 +214,8 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
         )
         .await?;
         save_artifact(state, &attempt, "grade.log", &graded.logs, &mut artifacts).await;
-        let results = nasiko_evals::testlog::parse(spec.log_parser, &graded.logs);
+        let results = nasiko_evals::testlog::parse_for_grading(spec.log_parser, &graded.logs)
+            .map_err(anyhow::Error::msg)?;
         (graded.exit_code, results)
     };
     let grade = grade::grade(&GradeInput {

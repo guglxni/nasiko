@@ -290,7 +290,8 @@ impl GateCtx<'_> {
         let built = outcome.stopped.is_none() && outcome.exit_code != Some(EXIT_BUILD);
         Ok(RunOutcome {
             built,
-            results: testlog::parse(spec.log_parser, &log),
+            results: testlog::parse_for_grading(spec.log_parser, &log)
+                .map_err(anyhow::Error::msg)?,
         })
     }
 }
@@ -359,8 +360,7 @@ mod tests {
             outcome(EXIT_BUILD, "error: could not compile"),
             outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
         ];
-        let spec =
-            spec::propose("o/r", &["Cargo.toml".into()], &Default::default()).expect("rust");
+        let spec = spec::propose("o/r", &["Cargo.toml".into()], &Default::default()).expect("rust");
         let task: TaskInstance =
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
         let limits = test_limits(&spec, 2048);
