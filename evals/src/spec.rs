@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::diff::{FileDiff, TestPathRules};
 use crate::testlog::LogParserKind;
 
 /// Build and test settings for one repository.
@@ -25,6 +26,11 @@ pub struct EnvSpec {
     pub build_cmd: String,
     /// Globs of test files.
     pub test_paths: Vec<String>,
+    /// Globs of files that decide how the tests run (runner config, dependency locks, modules
+    /// that shadow the runner). A fix that changes one is no task, and an agent's change to one
+    /// is dropped before grading, as its test edits are.
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
     pub log_parser: LogParserKind,
     /// Wall-clock limit for one test run.
     pub timeout_secs: u64,
@@ -115,6 +121,7 @@ pub fn propose(
             "**/*_tests.rs".into(),
             "**/tests.rs".into(),
         ],
+        protected_paths: Vec::new(),
         log_parser: LogParserKind::Cargo,
         timeout_secs: 1800,
         memory_mib: DEFAULT_MEMORY_MIB,
@@ -195,11 +202,70 @@ fn propose_python(
             "**/test_*.py".into(),
             "**/*_test.py".into(),
         ],
+        protected_paths: [
+            "**/conftest.py",
+            "pytest.ini",
+            "tox.ini",
+            "setup.cfg",
+            "setup.py",
+            "pyproject.toml",
+            "uv.lock",
+            "poetry.lock",
+            "requirements*.txt",
+            "**/*.pth",
+            "sitecustomize.py",
+            "usercustomize.py",
+            "pytest.py",
+            "pytest/**",
+            "_pytest/**",
+            "pluggy/**",
+        ]
+        .map(String::from)
+        .to_vec(),
         log_parser: LogParserKind::Pytest,
         timeout_secs: 1800,
         memory_mib: DEFAULT_MEMORY_MIB,
         local_path: None,
     })
+}
+
+impl EnvSpec {
+    /// Which changed files are tests.
+    pub fn test_rules(&self) -> TestPathRules {
+        TestPathRules::from_globs(&self.test_paths)
+    }
+
+    /// What an agent's patch loses before grading: test files and protected files.
+    pub fn ungraded_rules(&self) -> TestPathRules {
+        TestPathRules::from_globs(&[self.test_paths.as_slice(), self.protected_paths.as_slice()].concat())
+    }
+
+    /// The first file of a fix that changes how the tests run, if any.
+    pub fn protected_change<'a>(&self, fix: &'a [FileDiff]) -> Option<&'a str> {
+        let rules = TestPathRules::from_globs(&self.protected_paths);
+        fix.iter().map(FileDiff::path).find(|p| rules.is_test(p))
+    }
+}
+
+/// The pytest test scope of a task: the test modules its tests add or change (pytest collects
+/// `test_*.py` and `*_test.py`), or the whole `tests` folder when they change only helpers
+/// such as a `conftest.py`.
+pub fn python_test_scope(test_patch: &[FileDiff]) -> Vec<String> {
+    let mut modules: Vec<String> = test_patch
+        .iter()
+        .filter_map(|f| f.new_path.as_deref())
+        .filter(|p| {
+            let name = p.rsplit('/').next().unwrap_or(p);
+            name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+        })
+        .map(String::from)
+        .collect();
+    modules.sort();
+    modules.dedup();
+    if modules.is_empty() {
+        modules.push("tests".into());
+    }
+    modules
 }
 
 /// Whether pytest's configured `testpaths` (if any) are exactly `tests`.
@@ -622,6 +688,64 @@ mod tests {
             image(&[(".python-version", "pypy3.10\n")]),
             "python:3.12-slim-trixie"
         );
+    }
+
+    fn file(new_path: Option<&str>) -> FileDiff {
+        FileDiff {
+            old_path: Some("x".into()),
+            new_path: new_path.map(String::from),
+            text: String::new(),
+            added: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn python_scope_names_the_changed_test_modules_only() {
+        let patch = [
+            file(Some("tests/test_b.py")),
+            file(Some("tests/unit/dates_test.py")),
+            file(Some("tests/conftest.py")),
+            file(Some("tests/test_b.py")),
+            file(None),
+        ];
+        assert_eq!(
+            python_test_scope(&patch),
+            ["tests/test_b.py", "tests/unit/dates_test.py"]
+        );
+        assert_eq!(
+            python_test_scope(&[file(Some("tests/conftest.py"))]),
+            ["tests"]
+        );
+    }
+
+    #[test]
+    fn python_runner_files_are_protected_and_ungraded() {
+        let spec = propose(
+            "o/r",
+            &root(&["pyproject.toml", "tests", "uv.lock"]),
+            &texts(&[]),
+        )
+        .unwrap();
+        for path in [
+            "conftest.py",
+            "src/pkg/conftest.py",
+            "pyproject.toml",
+            "requirements-dev.txt",
+            "sitecustomize.py",
+            "pytest/__init__.py",
+            "src/x.pth",
+        ] {
+            assert_eq!(
+                spec.protected_change(&[file(Some(path))]),
+                Some(path),
+                "{path}"
+            );
+            assert!(spec.ungraded_rules().is_test(path), "{path}");
+        }
+        assert_eq!(spec.protected_change(&[file(Some("src/pkg/dates.py"))]), None);
+        assert!(!spec.ungraded_rules().is_test("src/pkg/dates.py"));
+        let rust = propose("o/r", &root(&["Cargo.toml"]), &texts(&[])).unwrap();
+        assert_eq!(rust.protected_change(&[file(Some("Cargo.toml"))]), None);
     }
 
     #[test]

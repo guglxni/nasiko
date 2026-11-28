@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use nasiko_evals::grade::{self, FailureClass, Grade, GradeInput, Resolution};
 use nasiko_evals::opencode::{self, AgentConfig};
 use nasiko_evals::report::{self, AttemptRecord};
-use nasiko_evals::{PriceQuality, RouterUsage, TestPathRules, TokenUsage, agent, diff, harvest};
+use nasiko_evals::{PriceQuality, RouterUsage, TokenUsage, agent, diff, harvest};
 use nasiko_runtime::{BatchFile, BatchJob, BatchLimits, BatchNetwork, BatchRunner, BatchStop};
 use serde_json::json;
 use uuid::Uuid;
@@ -251,7 +251,7 @@ async fn graded_patch(
 ) -> Result<String> {
     let files = diff::without_tests(
         diff::parse_unified(raw).context("the agent's diff is unreadable")?,
-        &TestPathRules::from_globs(&spec.test_paths),
+        &spec.ungraded_rules(),
     );
     let paths = harvest::graded_paths(&files);
     let base_texts = if paths.is_empty() {

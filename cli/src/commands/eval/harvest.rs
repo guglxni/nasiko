@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 pub use nasiko_evals::harvest::Outcome;
+use nasiko_evals::TestPathRules;
 use nasiko_evals::harvest::{self, FileVersions};
 use nasiko_evals::link::{self, LinkDecision};
 use nasiko_evals::session::claude_code::parse_claude_code_log;
@@ -177,7 +178,11 @@ fn save_task(
     linked: harvest::Linked,
 ) -> Result<Option<String>> {
     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
-    let mut split = harvest::split(&repo.diff(&base, &gold)?)?;
+    let spec = store.load_spec(&repo.slug())?;
+    let rules = spec
+        .as_ref()
+        .map_or_else(TestPathRules::rust_default, |s| s.test_rules());
+    let mut split = harvest::split_with(&repo.diff(&base, &gold)?, &rules)?;
     let mut versions = BTreeMap::new();
     for path in harvest::inline_test_paths(&split) {
         versions.insert(
@@ -190,6 +195,10 @@ fn save_task(
     }
     harvest::split_inline_rust_tests(&mut split, &versions)?;
     if !harvest::has_tests(&split) {
+        return Ok(None);
+    }
+    if let Some(path) = spec.as_ref().and_then(|s| s.protected_change(&split.gold)) {
+        eprintln!("skipped a task: the fix changes how the tests run ({path})");
         return Ok(None);
     }
     let task = harvest::draft_task(&repo.full_name(), &linked, split);
