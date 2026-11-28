@@ -81,6 +81,9 @@ nasiko eval review <task> --clarity 0 --validity 1 --effort "15 min - 1 hour"
 nasiko eval runs create --dataset <dataset> --model haiku --model opus --wait
 nasiko eval runs ls | show <run> | cancel <run> | rm <run>
 nasiko eval report <run> [--format text|json|md]
+nasiko eval gate <run> --candidate <config> --reference <config> \
+  [--max-quality-loss 0.05] [--min-savings 0] [--min-tasks 10] [--json]
+                        # exit 0: the switch keeps results; 1: blocked; 2: too little evidence
 ```
 
 Models, rewriters and reviewers are named by LLM config name (or id). The rewriter and

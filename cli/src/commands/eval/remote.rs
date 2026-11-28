@@ -638,6 +638,65 @@ pub fn report(id: &str, format: &str) -> Result<()> {
     Ok(())
 }
 
+/// `nasiko eval gate`: prints the decision, then exits with its code (0 pass, 1 block, 2
+/// insufficient evidence), so a deploy script can stop on it.
+pub fn gate(id: &str, mut policy: nasiko_evals::switch::Policy, json: bool) -> Result<()> {
+    let run = get(&format!("/evals/runs/{}", encode(id)))?;
+    let model_id = |wanted: &str| {
+        run["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["name"].as_str() == Some(wanted) || m["id"].as_str() == Some(wanted))
+            .and_then(|m| m["id"].as_str().map(str::to_string))
+            .with_context(|| format!("run {id} has no model {wanted:?}"))
+    };
+    policy.candidate = model_id(&policy.candidate)?;
+    policy.reference = model_id(&policy.reference)?;
+    let cells: Vec<nasiko_evals::switch::Cell> = run["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["attempt"].as_i64() == Some(1))
+        .map(|r| nasiko_evals::switch::Cell {
+            task: text(&r["task_id"]),
+            model: text(&r["model_id"]),
+            resolved: r["resolved"].as_bool(),
+            cost_usd: r["cost_usd"].as_f64(),
+        })
+        .collect();
+    let decision = nasiko_evals::switch::decide(&cells, &policy);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&decision)?);
+    } else {
+        let pct = |v: f64| format!("{:.0}%", v * 100.0);
+        println!(
+            "{:?}: {} paired tasks{}{}{}",
+            decision.verdict,
+            decision.paired,
+            decision
+                .difference
+                .map(|d| format!(
+                    ", resolved-rate change {} (95% range {} to {})",
+                    pct(d.value),
+                    pct(d.low95),
+                    pct(d.high95)
+                ))
+                .unwrap_or_default(),
+            decision
+                .savings
+                .map(|s| format!(", saving {}", pct(s)))
+                .unwrap_or_default(),
+            if decision.reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", decision.reasons.join(", "))
+            },
+        );
+    }
+    std::process::exit(decision.verdict.exit_code());
+}
+
 /// The report's summary as a table, then each model's headline.
 fn render(report: &Value, markdown: bool) -> String {
     let pct = |v: &Value| {
