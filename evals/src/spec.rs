@@ -1,5 +1,7 @@
 //! How to build and test one repository inside the eval container.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::testlog::LogParserKind;
@@ -41,6 +43,7 @@ pub struct EnvSpec {
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
+    Python,
 }
 
 /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
@@ -48,17 +51,50 @@ pub enum Language {
 /// need glibc 2.38+ and GCC 14's C++ runtime.
 pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
 
-/// Proposes a spec from the files at the repo root; `toolchain` is the content of
-/// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for unsupported repos.
-pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
+/// Root files whose text [`propose`] reads, when the repository has them.
+pub const DETECT_FILES: [&str; 4] = [
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    ".python-version",
+    "pyproject.toml",
+];
+
+/// Python version of the task image when the repository pins none.
+pub const DEFAULT_PYTHON: &str = "3.12";
+
+/// Why [`propose`] found no spec for a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unsupported {
+    #[error("no Cargo.toml, pyproject.toml or setup.py at the repository root")]
+    NoProjectFile,
+    #[error("a Python repository needs a tests/ folder at its root")]
+    NoTestsDirectory,
+    #[error("Python dependencies are not locked: add uv.lock, poetry.lock or requirements*.txt")]
+    UnlockedDependencies,
+    #[error("pytest testpaths other than tests/ are not supported")]
+    UnsupportedTestRoots,
+    #[error("pyproject.toml is not valid TOML")]
+    UnreadableProjectFile,
+}
+
+/// Proposes a spec from the files at the repo root. `files` holds the text of the
+/// [`DETECT_FILES`] the repo has. Cargo wins when a repo has both a `Cargo.toml` and Python.
+pub fn propose(
+    repo: &str,
+    root_files: &[String],
+    files: &BTreeMap<String, String>,
+) -> Result<EnvSpec, Unsupported> {
     if !root_files.iter().any(|f| f == "Cargo.toml") {
-        return None;
+        return propose_python(repo, root_files, files);
     }
+    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
+        .iter()
+        .find_map(|name| files.get(*name).map(String::as_str));
     let image = toolchain
         .and_then(rust_channel)
         .map(|v| format!("rust:{v}-trixie"))
         .unwrap_or_else(|| DEFAULT_RUST_IMAGE.to_string());
-    Some(EnvSpec {
+    Ok(EnvSpec {
         repo: repo.to_string(),
         language: Language::Rust,
         toolchain_image: image,
@@ -84,6 +120,146 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
         memory_mib: DEFAULT_MEMORY_MIB,
         local_path: None,
     })
+}
+
+/// One supported Python shape: a project file and `tests/` at the root, dependencies locked by
+/// uv, Poetry or requirements files, and pytest. Everything is installed into the image's own
+/// interpreter, so the eval commands need no virtualenv.
+fn propose_python(
+    repo: &str,
+    root_files: &[String],
+    files: &BTreeMap<String, String>,
+) -> Result<EnvSpec, Unsupported> {
+    let has = |name: &str| root_files.iter().any(|f| f == name);
+    if !has("pyproject.toml") && !has("setup.py") {
+        return Err(Unsupported::NoProjectFile);
+    }
+    if !has("tests") {
+        return Err(Unsupported::NoTestsDirectory);
+    }
+    let pyproject = files
+        .get("pyproject.toml")
+        .map(|text| text.parse::<toml_edit::DocumentMut>())
+        .transpose()
+        .map_err(|_| Unsupported::UnreadableProjectFile)?;
+    // shortcut: only pyproject.toml's testpaths is read, not pytest.ini/setup.cfg/tox.ini; read
+    // those too if a repo configures pytest there.
+    if pyproject.as_ref().is_some_and(|doc| !tests_only(doc)) {
+        return Err(Unsupported::UnsupportedTestRoots);
+    }
+    let requirements: Vec<&String> = root_files
+        .iter()
+        .filter(|f| f.starts_with("requirements") && f.ends_with(".txt"))
+        .collect();
+    // shortcut: uv and Poetry are installed at their latest release when the image is built;
+    // pin them if a lock file needs an older one.
+    let mut setup: Vec<String> = if has("uv.lock") {
+        vec![
+            "pip install --no-cache-dir uv".into(),
+            "UV_PROJECT_ENVIRONMENT=/usr/local uv sync --frozen --all-extras --all-groups".into(),
+        ]
+    } else if has("poetry.lock") {
+        vec![
+            "pip install --no-cache-dir poetry".into(),
+            "poetry config virtualenvs.create false".into(),
+            "poetry install --no-interaction --all-extras".into(),
+        ]
+    } else if !requirements.is_empty() {
+        let mut steps: Vec<String> = requirements
+            .iter()
+            .map(|f| format!("pip install --no-cache-dir -r {f}"))
+            .collect();
+        steps.push("pip install --no-cache-dir -e .".into());
+        steps
+    } else {
+        return Err(Unsupported::UnlockedDependencies);
+    };
+    // Does nothing when the lock already installs pytest.
+    setup.push("pip install --no-cache-dir pytest".into());
+    Ok(EnvSpec {
+        repo: repo.to_string(),
+        language: Language::Python,
+        toolchain_image: format!(
+            "python:{}-slim-trixie",
+            python_version(files, pyproject.as_ref())
+        ),
+        // Packages without a wheel for the image's platform compile from source.
+        system_packages: vec!["build-essential".into()],
+        setup,
+        // Collecting is Python's compile step: a test module that fails to import is a build
+        // failure, as a test that fails to compile is in Rust.
+        build_cmd: "python -m pytest --collect-only -q -p no:cacheprovider {scope}".into(),
+        test_cmd: "python -m pytest -rA --tb=no -p no:cacheprovider {scope}".into(),
+        test_paths: vec![
+            "tests/**".into(),
+            "**/test_*.py".into(),
+            "**/*_test.py".into(),
+        ],
+        log_parser: LogParserKind::Pytest,
+        timeout_secs: 1800,
+        memory_mib: DEFAULT_MEMORY_MIB,
+        local_path: None,
+    })
+}
+
+/// Whether pytest's configured `testpaths` (if any) are exactly `tests`.
+fn tests_only(pyproject: &toml_edit::DocumentMut) -> bool {
+    let Some(paths) = pyproject
+        .get("tool")
+        .and_then(|t| t.get("pytest"))
+        .and_then(|t| t.get("ini_options"))
+        .and_then(|t| t.get("testpaths"))
+    else {
+        return true;
+    };
+    let roots: Vec<&str> = match (paths.as_str(), paths.as_array()) {
+        (Some(one), _) => vec![one],
+        (None, Some(many)) => many.iter().filter_map(|v| v.as_str()).collect(),
+        (None, None) => return false,
+    };
+    roots.iter().map(|r| r.trim_end_matches('/')).eq(["tests"])
+}
+
+/// The image's Python: `.python-version`, else `requires-python`'s lower bound when it is newer
+/// than [`DEFAULT_PYTHON`], else the default.
+fn python_version(
+    files: &BTreeMap<String, String>,
+    pyproject: Option<&toml_edit::DocumentMut>,
+) -> String {
+    if let Some(pinned) = files
+        .get(".python-version")
+        .and_then(|t| t.lines().next())
+        .and_then(|line| minor_version(line.trim()))
+    {
+        return pinned;
+    }
+    let floor = pyproject
+        .and_then(|doc| doc.get("project")?.get("requires-python")?.as_str())
+        .and_then(|req| {
+            req.split(',')
+                .find_map(|c| c.trim().strip_prefix(">="))
+                .and_then(|v| minor_version(v.trim()))
+        });
+    match floor {
+        Some(v) if minor_of(&v) > minor_of(DEFAULT_PYTHON) => v,
+        _ => DEFAULT_PYTHON.to_string(),
+    }
+}
+
+/// `3.11.4` or `3.11` → `3.11`, for the CPython 3 releases with Debian 13 images.
+fn minor_version(version: &str) -> Option<String> {
+    let mut parts = version.split('.');
+    let (major, minor) = (parts.next()?, parts.next()?);
+    let minor: u32 = minor.parse().ok()?;
+    (major == "3" && (9..=14).contains(&minor)).then(|| format!("3.{minor}"))
+}
+
+fn minor_of(version: &str) -> u32 {
+    version
+        .split('.')
+        .nth(1)
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(0)
 }
 
 /// A build container's memory limit unless the spec says otherwise.
@@ -317,17 +493,149 @@ mod tests {
         assert_eq!(rust_channel("[toolchain]\nchannel = \"stable\"\n"), None);
     }
 
+    fn root(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn texts(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
     #[test]
     fn proposes_rust_for_cargo_repos() {
-        let spec =
-            propose("o/r", &["Cargo.toml".into()], Some("channel = \"1.92\"")).expect("rust");
+        let toolchain = texts(&[("rust-toolchain.toml", "channel = \"1.92\"")]);
+        let spec = propose("o/r", &root(&["Cargo.toml"]), &toolchain).expect("rust");
         assert_eq!(spec.toolchain_image, "rust:1.92-trixie");
-        assert!(propose("o/r", &["package.json".into()], None).is_none());
+        assert_eq!(
+            propose("o/r", &root(&["package.json"]), &texts(&[])),
+            Err(Unsupported::NoProjectFile)
+        );
+    }
+
+    #[test]
+    fn cargo_wins_over_python_in_a_mixed_repo() {
+        let spec = propose(
+            "o/r",
+            &root(&["Cargo.toml", "pyproject.toml", "tests", "uv.lock"]),
+            &texts(&[]),
+        )
+        .expect("rust");
+        assert_eq!(spec.language, Language::Rust);
+    }
+
+    #[test]
+    fn proposes_pytest_for_each_supported_lock() {
+        let uv = propose(
+            "o/r",
+            &root(&["pyproject.toml", "tests", "uv.lock"]),
+            &texts(&[("pyproject.toml", "[project]\nname = \"r\"\n")]),
+        )
+        .expect("uv");
+        assert_eq!(uv.language, Language::Python);
+        assert_eq!(uv.log_parser, LogParserKind::Pytest);
+        assert_eq!(uv.toolchain_image, "python:3.12-slim-trixie");
+        assert!(uv.setup.iter().any(|s| s.contains("uv sync --frozen")));
+        assert_eq!(
+            uv.setup.last().unwrap(),
+            "pip install --no-cache-dir pytest"
+        );
+
+        let poetry = propose(
+            "o/r",
+            &root(&["pyproject.toml", "tests", "poetry.lock"]),
+            &texts(&[]),
+        )
+        .expect("poetry");
+        assert!(poetry.setup.iter().any(|s| s.starts_with("poetry install")));
+
+        let pip = propose(
+            "o/r",
+            &root(&["setup.py", "tests", "requirements-dev.txt"]),
+            &texts(&[]),
+        )
+        .expect("requirements");
+        assert_eq!(
+            &pip.setup[..2],
+            [
+                "pip install --no-cache-dir -r requirements-dev.txt",
+                "pip install --no-cache-dir -e ."
+            ]
+        );
+    }
+
+    #[test]
+    fn python_repos_outside_the_supported_shape_say_why() {
+        let reject = |names: &[&str], pyproject: &str| {
+            propose(
+                "o/r",
+                &root(names),
+                &texts(&[("pyproject.toml", pyproject)]),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            reject(&["pyproject.toml", "uv.lock"], ""),
+            Unsupported::NoTestsDirectory
+        );
+        assert_eq!(
+            reject(&["pyproject.toml", "tests"], ""),
+            Unsupported::UnlockedDependencies
+        );
+        assert_eq!(
+            reject(&["pyproject.toml", "tests", "uv.lock"], "[tool"),
+            Unsupported::UnreadableProjectFile
+        );
+        let two_roots = "[tool.pytest.ini_options]\ntestpaths = [\"tests\", \"docs\"]\n";
+        assert_eq!(
+            reject(&["pyproject.toml", "tests", "uv.lock"], two_roots),
+            Unsupported::UnsupportedTestRoots
+        );
+        let one_root = "[tool.pytest.ini_options]\ntestpaths = \"tests/\"\n";
+        assert!(
+            propose(
+                "o/r",
+                &root(&["pyproject.toml", "tests", "uv.lock"]),
+                &texts(&[("pyproject.toml", one_root)])
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn python_version_comes_from_the_pin_then_a_newer_floor() {
+        let names = root(&["pyproject.toml", "tests", "uv.lock"]);
+        let image = |files: &[(&str, &str)]| {
+            propose("o/r", &names, &texts(files))
+                .expect("python")
+                .toolchain_image
+        };
+        assert_eq!(
+            image(&[(".python-version", "3.11.9\n")]),
+            "python:3.11-slim-trixie"
+        );
+        let newer = "[project]\nrequires-python = \">=3.13\"\n";
+        assert_eq!(
+            image(&[("pyproject.toml", newer)]),
+            "python:3.13-slim-trixie"
+        );
+        let older = "[project]\nrequires-python = \">=3.9, <4\"\n";
+        assert_eq!(
+            image(&[("pyproject.toml", older)]),
+            "python:3.12-slim-trixie"
+        );
+        assert_eq!(
+            image(&[(".python-version", "pypy3.10\n")]),
+            "python:3.12-slim-trixie"
+        );
     }
 
     #[test]
     fn a_spec_saved_before_memory_mib_reads_the_default() {
-        let mut saved = serde_json::to_value(propose("o/r", &["Cargo.toml".into()], None)).unwrap();
+        let spec = propose("o/r", &root(&["Cargo.toml"]), &texts(&[])).unwrap();
+        let mut saved = serde_json::to_value(spec).unwrap();
         saved.as_object_mut().unwrap().remove("memory_mib");
         let spec: EnvSpec = serde_json::from_value(saved).expect("old spec");
         assert_eq!(spec.memory_mib, DEFAULT_MEMORY_MIB);
@@ -335,7 +643,7 @@ mod tests {
 
     #[test]
     fn script_applies_patches_then_builds_then_tests() {
-        let spec = propose("o/r", &["Cargo.toml".into()], None).expect("rust");
+        let spec = propose("o/r", &root(&["Cargo.toml"]), &texts(&[])).expect("rust");
         let script = eval_script(&spec, &cargo_scope(&["nasiko-compress".into()]));
         let apply = script.find("model.patch").expect("applies model patch");
         let build = script.find("--no-run").expect("builds");
