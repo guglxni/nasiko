@@ -354,8 +354,7 @@ mod tests {
             outcome(EXIT_BUILD, "error: could not compile"),
             outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
         ];
-        let spec =
-            spec::propose("o/r", &["Cargo.toml".into()], &Default::default()).expect("rust");
+        let spec = spec::propose("o/r", &["Cargo.toml".into()], &Default::default()).expect("rust");
         let task: TaskInstance =
             serde_json::from_str(include_str!("testdata/task.json")).expect("task");
         let limits = test_limits(&spec, 2048);

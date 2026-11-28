@@ -75,6 +75,12 @@ pub enum Unsupported {
     UnsupportedTestRoots,
     #[error("pyproject.toml is not valid TOML")]
     UnreadableProjectFile,
+    #[error("unsupported requirements filename")]
+    UnsupportedRequirementsFile,
+    #[error("multiple project roots are unsupported")]
+    UnsupportedWorkspace,
+    #[error("incompatible or unsupported Python version constraint")]
+    UnsupportedPythonVersion,
 }
 
 /// Proposes a spec from the files at the repo root. `files` holds the text of the
@@ -147,41 +153,54 @@ fn propose_python(
     if pyproject.as_ref().is_some_and(|doc| !tests_only(doc)) {
         return Err(Unsupported::UnsupportedTestRoots);
     }
-    let requirements: Vec<&String> = root_files
+    if pyproject
+        .as_ref()
+        .and_then(|doc| doc.get("tool")?.get("uv")?.get("workspace"))
+        .is_some()
+    {
+        return Err(Unsupported::UnsupportedWorkspace);
+    }
+    let mut requirements: Vec<&String> = root_files
         .iter()
         .filter(|f| f.starts_with("requirements") && f.ends_with(".txt"))
         .collect();
-    // shortcut: uv and Poetry are installed at their latest release when the image is built;
-    // pin them if a lock file needs an older one.
+    requirements.sort();
+    if requirements.iter().any(|name| {
+        !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }) {
+        return Err(Unsupported::UnsupportedRequirementsFile);
+    }
     let mut setup: Vec<String> = if has("uv.lock") {
         vec![
-            "pip install --no-cache-dir uv".into(),
+            "pip install --no-cache-dir uv==0.12.1".into(),
             "UV_PROJECT_ENVIRONMENT=/usr/local uv sync --frozen --all-extras --all-groups".into(),
         ]
     } else if has("poetry.lock") {
         vec![
-            "pip install --no-cache-dir poetry".into(),
+            "pip install --no-cache-dir poetry==2.2.1".into(),
             "poetry config virtualenvs.create false".into(),
             "poetry install --no-interaction --all-extras".into(),
         ]
     } else if !requirements.is_empty() {
         let mut steps: Vec<String> = requirements
             .iter()
-            .map(|f| format!("pip install --no-cache-dir -r {f}"))
+            .map(|f| format!("pip install --no-cache-dir --require-hashes -r {f}"))
             .collect();
-        steps.push("pip install --no-cache-dir -e .".into());
+        steps.push("pip install --no-cache-dir --no-deps --no-build-isolation -e .".into());
         steps
     } else {
         return Err(Unsupported::UnlockedDependencies);
     };
-    // Does nothing when the lock already installs pytest.
-    setup.push("pip install --no-cache-dir pytest".into());
+    // Require the project lock to supply a parser-compatible pytest version.
+    setup.push("python -c 'import pytest; assert pytest.version_tuple[0] in (7, 8)'".into());
     Ok(EnvSpec {
         repo: repo.to_string(),
         language: Language::Python,
         toolchain_image: format!(
             "python:{}-slim-trixie",
-            python_version(files, pyproject.as_ref())
+            python_version(files, pyproject.as_ref())?
         ),
         // Packages without a wheel for the image's platform compile from source.
         system_packages: vec!["build-essential".into()],
@@ -189,7 +208,7 @@ fn propose_python(
         // Collecting is Python's compile step: a test module that fails to import is a build
         // failure, as a test that fails to compile is in Rust.
         build_cmd: "python -m pytest --collect-only -q -p no:cacheprovider {scope}".into(),
-        test_cmd: "python -m pytest -rA --tb=no -p no:cacheprovider {scope}".into(),
+        test_cmd: "python -m pytest -rA --tb=no -p no:cacheprovider --continue-on-collection-errors {scope}".into(),
         test_paths: vec![
             "tests/**".into(),
             "**/test_*.py".into(),
@@ -214,7 +233,10 @@ fn tests_only(pyproject: &toml_edit::DocumentMut) -> bool {
     };
     let roots: Vec<&str> = match (paths.as_str(), paths.as_array()) {
         (Some(one), _) => vec![one],
-        (None, Some(many)) => many.iter().filter_map(|v| v.as_str()).collect(),
+        (None, Some(many)) => match many.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>() {
+            Some(names) => names,
+            None => return false,
+        },
         (None, None) => return false,
     };
     roots.iter().map(|r| r.trim_end_matches('/')).eq(["tests"])
@@ -225,41 +247,67 @@ fn tests_only(pyproject: &toml_edit::DocumentMut) -> bool {
 fn python_version(
     files: &BTreeMap<String, String>,
     pyproject: Option<&toml_edit::DocumentMut>,
-) -> String {
-    if let Some(pinned) = files
+) -> Result<String, Unsupported> {
+    let pinned = files
         .get(".python-version")
-        .and_then(|t| t.lines().next())
-        .and_then(|line| minor_version(line.trim()))
-    {
-        return pinned;
+        .map(|v| python_minor(v.trim()).ok_or(Unsupported::UnsupportedPythonVersion))
+        .transpose()?;
+    let requirement =
+        pyproject.and_then(|doc| doc.get("project")?.get("requires-python")?.as_str());
+    let mut candidates: Vec<u32> = (9..=14).collect();
+    if let Some(req) = requirement {
+        for part in req.split(',').map(str::trim) {
+            let (operator, version) = [">=", "<=", "==", "!=", "<", ">"]
+                .iter()
+                .find_map(|op| part.strip_prefix(op).map(|v| (*op, v.trim())))
+                .ok_or(Unsupported::UnsupportedPythonVersion)?;
+            if version == "4" && operator == "<" {
+                continue;
+            }
+            let mut pieces = version.split('.');
+            if pieces.next() != Some("3") {
+                return Err(Unsupported::UnsupportedPythonVersion);
+            }
+            let value: u32 = pieces
+                .next()
+                .and_then(|n| n.parse().ok())
+                .ok_or(Unsupported::UnsupportedPythonVersion)?;
+            if pieces.next().is_some() {
+                return Err(Unsupported::UnsupportedPythonVersion);
+            }
+            candidates.retain(|&m| match operator {
+                ">=" => m >= value,
+                "<=" => m <= value,
+                "<" => m < value,
+                ">" => m > value,
+                "==" => m == value,
+                _ => m != value,
+            });
+        }
     }
-    let floor = pyproject
-        .and_then(|doc| doc.get("project")?.get("requires-python")?.as_str())
-        .and_then(|req| {
-            req.split(',')
-                .find_map(|c| c.trim().strip_prefix(">="))
-                .and_then(|v| minor_version(v.trim()))
-        });
-    match floor {
-        Some(v) if minor_of(&v) > minor_of(DEFAULT_PYTHON) => v,
-        _ => DEFAULT_PYTHON.to_string(),
-    }
+    let chosen = if let Some(minor) = pinned {
+        candidates.into_iter().find(|m| *m == minor)
+    } else {
+        let default = python_minor(DEFAULT_PYTHON).unwrap();
+        candidates
+            .into_iter()
+            .min_by_key(|m| (m.abs_diff(default), *m))
+    };
+    chosen
+        .map(|minor| format!("3.{minor}"))
+        .ok_or(Unsupported::UnsupportedPythonVersion)
 }
 
-/// `3.11.4` or `3.11` → `3.11`, for the CPython 3 releases with Debian 13 images.
-fn minor_version(version: &str) -> Option<String> {
-    let mut parts = version.split('.');
-    let (major, minor) = (parts.next()?, parts.next()?);
-    let minor: u32 = minor.parse().ok()?;
-    (major == "3" && (9..=14).contains(&minor)).then(|| format!("3.{minor}"))
-}
-
-fn minor_of(version: &str) -> u32 {
-    version
-        .split('.')
-        .nth(1)
-        .and_then(|m| m.parse().ok())
-        .unwrap_or(0)
+fn python_minor(value: &str) -> Option<u32> {
+    let mut parts = value.split('.');
+    if parts.next()? != "3" {
+        return None;
+    }
+    let minor: u32 = parts.next()?.parse().ok()?;
+    if let Some(patch) = parts.next() {
+        patch.parse::<u32>().ok()?;
+    }
+    ((9..=14).contains(&minor) && parts.next().is_none()).then_some(minor)
 }
 
 /// A build container's memory limit unless the spec says otherwise.
@@ -538,7 +586,7 @@ mod tests {
         assert_eq!(uv.log_parser, LogParserKind::Pytest);
         assert_eq!(uv.toolchain_image, "python:3.12-slim-trixie");
         assert!(uv.setup.iter().any(|s| s.contains("uv sync --frozen")));
-        assert_eq!(uv.setup.last().unwrap(), "pip install --no-cache-dir pytest");
+        assert!(uv.setup.last().unwrap().contains("pytest.version_tuple"));
 
         let poetry = propose(
             "o/r",
@@ -557,8 +605,8 @@ mod tests {
         assert_eq!(
             &pip.setup[..2],
             [
-                "pip install --no-cache-dir -r requirements-dev.txt",
-                "pip install --no-cache-dir -e ."
+                "pip install --no-cache-dir --require-hashes -r requirements-dev.txt",
+                "pip install --no-cache-dir --no-deps --no-build-isolation -e ."
             ]
         );
     }
@@ -566,7 +614,12 @@ mod tests {
     #[test]
     fn python_repos_outside_the_supported_shape_say_why() {
         let reject = |names: &[&str], pyproject: &str| {
-            propose("o/r", &root(names), &texts(&[("pyproject.toml", pyproject)])).unwrap_err()
+            propose(
+                "o/r",
+                &root(names),
+                &texts(&[("pyproject.toml", pyproject)]),
+            )
+            .unwrap_err()
         };
         assert_eq!(
             reject(&["pyproject.toml", "uv.lock"], ""),
@@ -618,9 +671,30 @@ mod tests {
             image(&[("pyproject.toml", older)]),
             "python:3.12-slim-trixie"
         );
+        let narrow = "[project]\nrequires-python = '>=3.9,<3.12'\n";
         assert_eq!(
-            image(&[(".python-version", "pypy3.10\n")]),
-            "python:3.12-slim-trixie"
+            image(&[("pyproject.toml", narrow)]),
+            "python:3.11-slim-trixie"
+        );
+        assert_eq!(
+            propose("o/r", &names, &texts(&[(".python-version", "pypy3.10")])),
+            Err(Unsupported::UnsupportedPythonVersion)
+        );
+        assert_eq!(
+            propose(
+                "o/r",
+                &names,
+                &texts(&[(".python-version", "3.12"), ("pyproject.toml", narrow)])
+            ),
+            Err(Unsupported::UnsupportedPythonVersion)
+        );
+        assert_eq!(
+            propose(
+                "o/r",
+                &root(&["setup.py", "tests", "requirements extras.txt"]),
+                &texts(&[])
+            ),
+            Err(Unsupported::UnsupportedRequirementsFile)
         );
     }
 
